@@ -35,7 +35,7 @@ _tcgdex_image_index = {}  # lang_code -> {card_id_lower: image_base_url}
 _failed_downloads = set()  # (clean_id, lang_code) que fallaron en esta sesión
 
 _HTTP_HEADERS = {
-    "User-Agent": "PokeBinder/1.5 (https://github.com/Media-Hub-Site/PokeBinderInventory)"
+    "User-Agent": "PokeBinder/1.5 (https://github.com/UnifySuite/PokeBinderInventory)"
 }
 
 

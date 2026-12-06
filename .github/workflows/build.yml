@@ -72,8 +72,8 @@ jobs:
       - name: Sign Executable Binary (Code Signing)
         shell: pwsh
         env:
-          MEDIAHUB_CERT_BASE64: ${{ secrets.MEDIAHUB_CERT_BASE64 }}
-          MEDIAHUB_CERT_PASSWORD: ${{ secrets.MEDIAHUB_CERT_PASSWORD }}
+          UNIFYSUITE_CERT_BASE64: ${{ secrets.UNIFYSUITE_CERT_BASE64 || secrets.MEDIAHUB_CERT_BASE64 }}
+          UNIFYSUITE_CERT_PASSWORD: ${{ secrets.UNIFYSUITE_CERT_PASSWORD || secrets.MEDIAHUB_CERT_PASSWORD }}
         run: |
           if (Test-Path "dist\PokeBinder\PokeBinder.exe") {
             .\scripts\sign_binary.ps1 -FilePath "dist\PokeBinder\PokeBinder.exe"
@@ -103,8 +103,8 @@ jobs:
       - name: Sign Inno Setup Installer
         shell: pwsh
         env:
-          MEDIAHUB_CERT_BASE64: ${{ secrets.MEDIAHUB_CERT_BASE64 }}
-          MEDIAHUB_CERT_PASSWORD: ${{ secrets.MEDIAHUB_CERT_PASSWORD }}
+          UNIFYSUITE_CERT_BASE64: ${{ secrets.UNIFYSUITE_CERT_BASE64 || secrets.MEDIAHUB_CERT_BASE64 }}
+          UNIFYSUITE_CERT_PASSWORD: ${{ secrets.UNIFYSUITE_CERT_PASSWORD || secrets.MEDIAHUB_CERT_PASSWORD }}
         run: |
           if (Test-Path "Output\PokeBinder-Setup.exe") {
             .\scripts\sign_binary.ps1 -FilePath "Output\PokeBinder-Setup.exe"

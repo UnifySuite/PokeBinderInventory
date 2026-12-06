@@ -315,7 +315,7 @@ def main():
         install_global_exception_hook()
 
     # Soporte para inyección de idioma desde Launcher (--lang=es/en) o variable de entorno
-    lang_arg = os.environ.get("MEDIAHUB_APP_LANG", "")
+    lang_arg = os.environ.get("UNIFYSUITE_APP_LANG", "")
     for arg in sys.argv[1:]:
         if arg.startswith("--lang="):
             lang_arg = arg.split("=", 1)[1].strip()

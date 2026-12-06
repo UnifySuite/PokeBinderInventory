@@ -1,8 +1,8 @@
-﻿; Script de Inno Setup para PokeBinder (Media Hub)
+﻿; Script de Inno Setup para PokeBinder (UnifySuite)
 #define MyAppName "PokeBinder"
 #define MyAppVersion "1.5.0"
-#define MyAppPublisher "Media Hub (Alan Dave)"
-#define MyAppURL "https://github.com/Media-Hub-Site/PokeBinderInventory"
+#define MyAppPublisher "UnifySuite (Alan Dave)"
+#define MyAppURL "https://github.com/UnifySuite/PokeBinderInventory"
 #define MyAppExeName "PokeBinder.exe"
 
 [Setup]
@@ -109,7 +109,7 @@ begin
       if NeedsVCRedist then
         DownloadPage.Add('https://aka.ms/vs/17/release/vc_redist.x64.exe', 'vc_redist.x64.exe', '');
       if NeedsImages then
-        DownloadPage.Add('https://github.com/Media-Hub-Site/PokeBinderInventory/releases/download/assets-v1/images.zip', 'images.zip', '');
+        DownloadPage.Add('https://github.com/UnifySuite/PokeBinderInventory/releases/download/assets-v1/images.zip', 'images.zip', '');
 
       DownloadPage.Show;
       try

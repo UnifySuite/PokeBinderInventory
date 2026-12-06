@@ -38,7 +38,7 @@ Una aplicación de escritorio moderna y avanzada desarrollada con **PyQt6** y **
 
 1. **Clonar el repositorio**:
    ```bash
-   git clone https://github.com/Media-Hub-Site/PokeBinderInventory.git
+   git clone https://github.com/UnifySuite/PokeBinderInventory.git
    cd PokeBinder
    ```
 

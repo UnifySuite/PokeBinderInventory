@@ -26,11 +26,30 @@ jobs:
           python-version: '3.11'
           cache: 'pip'
 
+      - name: Set up Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust Cargo Dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust_core -> target"
+
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller
+          pip install pyinstaller maturin
           pip install -r requirements.txt
+
+      - name: Build and Install Native Rust Core (pokebinder_core)
+        shell: pwsh
+        run: |
+          maturin build --release --manifest-path rust_core/Cargo.toml --interpreter python
+          $wheel = Get-ChildItem -Path "rust_core/target/wheels" -Filter "pokebinder_core-*.whl" | Select-Object -First 1
+          if (-not $wheel) {
+            throw "No se encontró el wheel compilado de pokebinder_core"
+          }
+          pip install --force-reinstall $wheel.FullName
+          python -c "import pokebinder_core; print('pokebinder_core ready:', pokebinder_core.__file__)"
 
       - name: Generate Release Tag Name and version.json
         id: tag_name

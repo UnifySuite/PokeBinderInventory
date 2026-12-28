@@ -106,9 +106,11 @@ class DraggableCardLabel(QLabel):
 
         card_lang = idioma or language_manager.current_language
         if self.nombre_archivo:
-            hi_pix = get_webp_pixmap(self.id_api, self.nombre_archivo, card_lang, size=(450, 630))
+            hi_pix = get_webp_pixmap(
+                self.id_api, self.nombre_archivo, card_lang, size=None, variante=getattr(self, "variante", None)
+            )
             if not hi_pix:
-                hi_pix = get_pixmap_from_zip(self.nombre_archivo, size=(450, 630), id_api=self.id_api)
+                hi_pix = get_pixmap_from_zip(self.nombre_archivo, size=(650, 910), id_api=self.id_api)
             if hi_pix:
                 pix = hi_pix
         if parent_win and pix and not pix.isNull():
@@ -147,6 +149,7 @@ class BinderSlot(QLabel):
         self.info_btn = None
         self.sleeve_btn = None
         self.carta_obj = None
+        self._source_pixmap = None
         self._is_hovered = False
 
         self.setFixedSize(slot_w, slot_h)
@@ -185,9 +188,11 @@ class BinderSlot(QLabel):
 
         card_lang = idioma or language_manager.current_language
         if self.nombre_archivo:
-            hi_pix = get_webp_pixmap(self.id_api, self.nombre_archivo, card_lang, size=(450, 630))
+            hi_pix = get_webp_pixmap(
+                self.id_api, self.nombre_archivo, card_lang, size=None, variante=getattr(self, "variante", None)
+            )
             if not hi_pix:
-                hi_pix = get_pixmap_from_zip(self.nombre_archivo, size=(450, 630), id_api=self.id_api)
+                hi_pix = get_pixmap_from_zip(self.nombre_archivo, size=(650, 910), id_api=self.id_api)
             if hi_pix:
                 pix = hi_pix
         if parent_win and pix and not pix.isNull():
@@ -289,6 +294,42 @@ class BinderSlot(QLabel):
             """)
             self.clear()
 
+    def _apply_scaled_pixmap(self):
+        """Re-escala la imagen fuente guardada al tamaño actual del bolsillo/carta."""
+        if not self.id_api or self._source_pixmap is None or self._source_pixmap.isNull():
+            return None
+        if self.binder_type == "toploader":
+            tw = max(40, self.card_w - 6)
+            th = max(56, self.card_h - 8)
+            scaled_pix = scale_cached_pixmap(self._source_pixmap, tw, th, keep_aspect=True, smooth=True)
+        else:
+            scaled_pix = scale_cached_pixmap(self._source_pixmap, self.card_w, self.card_h, keep_aspect=True, smooth=True)
+        self.setPixmap(scaled_pix)
+        return scaled_pix
+
+    def _reposition_badges(self):
+        if self.variant_badge:
+            self.variant_badge.move(3, 3)
+        if self.info_btn:
+            self.info_btn.move(max(3, self.slot_w - 26), 3)
+        if self.lang_badge:
+            bh = self.lang_badge.height()
+            self.lang_badge.move(3, max(3, self.slot_h - bh - 3))
+        if self.sleeve_btn:
+            self.sleeve_btn.move(max(3, self.slot_w - 25), max(3, self.slot_h - 25))
+
+    def set_slot_dimensions(self, slot_w: int, slot_h: int, card_w: int, card_h: int):
+        """Actualiza en vivo el tamaño del bolsillo y re-escala la carta sin recargar desde disco."""
+        self.slot_w = int(slot_w)
+        self.slot_h = int(slot_h)
+        self.card_w = int(card_w)
+        self.card_h = int(card_h)
+        self.setFixedSize(self.slot_w, self.slot_h)
+        if self.id_api:
+            self._apply_scaled_pixmap()
+            self._reposition_badges()
+        self.update()
+
     def set_card(self, id_api, nombre_archivo, pixmap, idioma=None, variante="Normal", carta=None, animate_insert=False, sleeve_color=None):
         self.id_api = id_api
         self.nombre_archivo = nombre_archivo
@@ -296,16 +337,9 @@ class BinderSlot(QLabel):
         self.variante = variante or "Normal"
         self.sleeve_color = sleeve_color if (sleeve_color and QColor(sleeve_color).isValid()) else None
         self.carta_obj = carta
+        self._source_pixmap = pixmap
         self.selected = False
-        scaled_pix = None
-        if pixmap:
-            if self.binder_type == "toploader":
-                tw = max(40, self.card_w - 6)
-                th = max(56, self.card_h - 8)
-                scaled_pix = scale_cached_pixmap(pixmap, tw, th, keep_aspect=True, smooth=True)
-            else:
-                scaled_pix = scale_cached_pixmap(pixmap, self.card_w, self.card_h, keep_aspect=True, smooth=True)
-            self.setPixmap(scaled_pix)
+        scaled_pix = self._apply_scaled_pixmap() if pixmap else None
 
         # Botón vertical de variante (arriba a la izquierda)
         if not self.variant_badge:
@@ -314,7 +348,6 @@ class BinderSlot(QLabel):
         else:
             self.variant_badge.id_api = self.id_api
             self.variant_badge.set_variante(self.variante)
-        self.variant_badge.move(3, 3)
 
         # Burbuja de información de la carta (arriba a la derecha, Issue #17)
         if self.info_btn:
@@ -322,7 +355,6 @@ class BinderSlot(QLabel):
             self.info_btn = None
         if carta is not None:
             self.info_btn = InfoIconLabel(carta, self)
-            self.info_btn.move(self.slot_w - 26, 3)
 
         # Insignia de idioma (abajo a la izquierda)
         if self.idioma:
@@ -330,8 +362,6 @@ class BinderSlot(QLabel):
                 self.lang_badge = LanguageBadgeLabel(self.idioma, self)
             else:
                 self.lang_badge.setText(self.idioma)
-            bh = self.lang_badge.height()
-            self.lang_badge.move(3, self.slot_h - bh - 3)
         elif self.lang_badge:
             self.lang_badge.hide()
 
@@ -342,7 +372,7 @@ class BinderSlot(QLabel):
             self.sleeve_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             self.sleeve_btn.setToolTip(t("Cambiar color de fondo (sleeve)"))
             self.sleeve_btn.clicked.connect(self._open_sleeve_color_menu)
-        self.sleeve_btn.move(self.slot_w - 25, self.slot_h - 25)
+        self._reposition_badges()
         self._refresh_sleeve_btn_style()
 
         self.apply_details_visibility()
@@ -567,6 +597,7 @@ class BinderSlot(QLabel):
         self.variante = "Normal"
         self.sleeve_color = None
         self.carta_obj = None
+        self._source_pixmap = None
         self.selected = False
         if self.variant_badge:
             self.variant_badge.hide()
@@ -815,12 +846,34 @@ class BinderSlot(QLabel):
 
 
 class BinderPage(QWidget):
-    def __init__(self, page_index, binder_view, rows, cols, slot_w, slot_h, card_w, card_h, is_left=True, interior_color=None, binder_type="normal", parent=None):
+    def __init__(
+        self,
+        page_index,
+        binder_view,
+        rows,
+        cols,
+        slot_w,
+        slot_h,
+        card_w,
+        card_h,
+        is_left=True,
+        interior_color=None,
+        binder_type="normal",
+        slot_spacing=10,
+        page_margin=10,
+        parent=None,
+    ):
         super().__init__(parent)
         self.page_index = page_index
         self.binder_view = binder_view
         self.rows = rows
         self.cols = cols
+        self.slot_w = int(slot_w)
+        self.slot_h = int(slot_h)
+        self.card_w = int(card_w)
+        self.card_h = int(card_h)
+        self.slot_spacing = int(slot_spacing)
+        self.page_margin = int(page_margin)
         self.is_left = is_left
         self.interior_color = interior_color or "#18181e"
         self.binder_type = "toploader" if binder_type == "toploader" else "normal"
@@ -831,9 +884,11 @@ class BinderPage(QWidget):
 
         self.setAcceptDrops(True)
 
-        layout = QGridLayout(self)
-        layout.setSpacing(10)
-        layout.setContentsMargins(10, 10, 10, 10)
+        self.grid_layout = QGridLayout(self)
+        self.grid_layout.setSpacing(self.slot_spacing)
+        self.grid_layout.setContentsMargins(
+            self.page_margin, self.page_margin, self.page_margin, self.page_margin
+        )
 
         self.slots = []
         for r in range(rows):
@@ -844,14 +899,16 @@ class BinderPage(QWidget):
                     slot_idx,
                     parent=self,
                     binder_view=binder_view,
-                    slot_w=slot_w,
-                    slot_h=slot_h,
-                    card_w=card_w,
-                    card_h=card_h,
+                    slot_w=self.slot_w,
+                    slot_h=self.slot_h,
+                    card_w=self.card_w,
+                    card_h=self.card_h,
                     binder_type=self.binder_type,
                 )
-                layout.addWidget(slot, r, c)
+                self.grid_layout.addWidget(slot, r, c)
                 self.slots.append(slot)
+
+        self._apply_page_fixed_size()
 
         self.page_move_handle = QLabel(f"⇄ {t('Hoja')} {self.page_index + 1} · {t('Arrastrar')}", self)
         self.page_move_handle.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -859,6 +916,38 @@ class BinderPage(QWidget):
         self.page_move_handle.adjustSize()
         self.page_move_handle.hide()
         self._refresh_move_handle_style()
+
+    def _apply_page_fixed_size(self):
+        w = self.cols * self.slot_w + (self.cols - 1) * self.slot_spacing + 2 * self.page_margin
+        h = self.rows * self.slot_h + (self.rows - 1) * self.slot_spacing + 2 * self.page_margin
+        self.setFixedSize(w, h)
+
+    def set_slot_dimensions(
+        self,
+        slot_w: int,
+        slot_h: int,
+        card_w: int,
+        card_h: int,
+        slot_spacing: int = 10,
+        page_margin: int = 10,
+    ):
+        """Redimensiona la hoja y todos sus bolsillos de forma responsiva."""
+        self.slot_w = int(slot_w)
+        self.slot_h = int(slot_h)
+        self.card_w = int(card_w)
+        self.card_h = int(card_h)
+        self.slot_spacing = int(slot_spacing)
+        self.page_margin = int(page_margin)
+
+        self.grid_layout.setSpacing(self.slot_spacing)
+        self.grid_layout.setContentsMargins(
+            self.page_margin, self.page_margin, self.page_margin, self.page_margin
+        )
+        for slot in self.slots:
+            slot.set_slot_dimensions(self.slot_w, self.slot_h, self.card_w, self.card_h)
+        self._apply_page_fixed_size()
+        self._position_move_handle()
+        self.update()
 
     def _refresh_move_handle_style(self):
         if self._move_selected:
@@ -1117,15 +1206,19 @@ class BinderInsideCoverWidget(QFrame):
         interior_color=None,
         advanced_design=None,
         locked: bool = False,
+        slot_spacing: int = 10,
+        page_margin: int = 10,
         parent=None,
     ):
         super().__init__(parent)
+        self.rows = int(rows)
+        self.cols = int(cols)
         self.folder_name = folder_name or "Mi Binder"
         self.interior_color = interior_color or "#18181e"
         self.advanced_design = advanced_design
         self.locked = bool(locked)
-        w = cols * slot_w + (cols - 1) * 10 + 20
-        h = rows * slot_h + (rows - 1) * 10 + 20
+        w = self.cols * int(slot_w) + (self.cols - 1) * int(slot_spacing) + 2 * int(page_margin)
+        h = self.rows * int(slot_h) + (self.rows - 1) * int(slot_spacing) + 2 * int(page_margin)
         self.setFixedSize(w, h)
 
         self.btn_edit_inside = QPushButton(t("Editar portada"), self)
@@ -1151,6 +1244,20 @@ class BinderInsideCoverWidget(QFrame):
         self.btn_edit_inside.move(max(12, w - self.btn_edit_inside.width() - 12), 12)
         self.btn_edit_inside.clicked.connect(self.edit_inside_requested.emit)
         self.btn_edit_inside.setVisible(not self.locked)
+
+    def set_slot_dimensions(
+        self,
+        slot_w: int,
+        slot_h: int,
+        slot_spacing: int = 10,
+        page_margin: int = 10,
+    ):
+        """Redimensiona el interior de la portada para igualar el tamaño responsivo de BinderPage."""
+        w = self.cols * int(slot_w) + (self.cols - 1) * int(slot_spacing) + 2 * int(page_margin)
+        h = self.rows * int(slot_h) + (self.rows - 1) * int(slot_spacing) + 2 * int(page_margin)
+        self.setFixedSize(w, h)
+        self.btn_edit_inside.move(max(12, w - self.btn_edit_inside.width() - 12), 12)
+        self.update()
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and not self.locked:

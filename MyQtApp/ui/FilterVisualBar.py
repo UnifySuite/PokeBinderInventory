@@ -5,7 +5,15 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QRectF, QPointF, pyqtSignal
 from PyQt6.QtGui import QPainter, QPainterPath, QColor, QPen, QPolygonF
 
-from MyQtApp.config import load_settings
+from MyQtApp.config import (
+    load_settings,
+    get_card_zoom_pct,
+    clamp_card_zoom_pct,
+    CARD_ZOOM_MIN_PCT,
+    CARD_ZOOM_MAX_PCT,
+    CARD_ZOOM_STEP_PCT,
+    CARD_ZOOM_DEFAULT_PCT,
+)
 from MyQtApp.i18n import t
 
 
@@ -39,23 +47,16 @@ GENERATION_FILTERS = [
     ("Paldea", "Paldea", "#9333ea", "#ffffff"),
 ]
 
-ZOOM_LEVELS = [
-    ("Pequeño", "Compacto"),
-    ("Normal", "Normal"),
-    ("Grande", "Grande"),
-]
-
-
 class EnergyTypeFilterBar(QFrame):
     """
     Barra visual compacta y complementaria de filtros rápidos por Tipo de Energía o Generación Pokémon
     + botón compacto para alternar entre modos de filtro rápido
-    + control de escala/zoom de cuadrícula (Compacto / Normal / Grande).
+    + control de escala/zoom flexible de cuadrícula (- / % / +).
     Se sincroniza bidireccionalmente con el QComboBox de Tipo existente sin reemplazarlo.
     """
     type_selected = pyqtSignal(object)        # str | None
     generation_selected = pyqtSignal(object)  # str | None
-    zoom_changed = pyqtSignal(str)            # "Pequeño" | "Normal" | "Grande"
+    zoom_changed = pyqtSignal(int)            # porcentaje entre CARD_ZOOM_MIN_PCT y CARD_ZOOM_MAX_PCT
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -64,10 +65,9 @@ class EnergyTypeFilterBar(QFrame):
         self._mode = "energy"  # "energy" | "generation"
         self._active_type = None
         self._active_generation = None
-        self._active_zoom = load_settings().get("tamano_cartas", "Normal")
+        self._active_zoom = get_card_zoom_pct(load_settings())
         self._type_buttons = {}
         self._gen_buttons = {}
-        self._zoom_buttons = {}
 
         self.setStyleSheet("""
             QFrame#EnergyTypeFilterBar {
@@ -168,20 +168,62 @@ class EnergyTypeFilterBar(QFrame):
         sep.setStyleSheet("background-color: #f2b8c3; border: none;")
         layout.addWidget(sep)
 
-        # Control de Zoom / Escala de cartas
+        # Control de Zoom / Escala flexible de cartas (- / % / +)
         self.lbl_zoom = QLabel(t("Vista"))
         self.lbl_zoom.setStyleSheet(
             "font-size: 11px; font-weight: 700; color: #5a2a3a; border: none; background: transparent;"
         )
         layout.addWidget(self.lbl_zoom)
 
-        for key, display in ZOOM_LEVELS:
-            zbtn = QPushButton(t(display))
-            zbtn.setCursor(Qt.CursorShape.PointingHandCursor)
-            zbtn.setFixedHeight(22)
-            zbtn.clicked.connect(lambda ch, k=key: self._on_zoom_clicked(k))
-            layout.addWidget(zbtn)
-            self._zoom_buttons[key] = zbtn
+        zoom_step_btn_style = """
+            QPushButton {
+                background-color: #ffffff;
+                color: #5a2a3a;
+                font-size: 13px;
+                font-weight: 800;
+                border: 1px solid #f2b8c3;
+                border-radius: 8px;
+                padding: 0px;
+            }
+            QPushButton:hover {
+                background-color: #ffdfe6;
+                border-color: #f56b7b;
+                color: #c8324c;
+            }
+            QPushButton:pressed {
+                background-color: #f56b7b;
+                border-color: #e05263;
+                color: #ffffff;
+            }
+            QPushButton:disabled {
+                background-color: #faf0f2;
+                color: #cfa9b2;
+                border-color: #f3d7dd;
+            }
+        """
+
+        self.btn_zoom_out = QPushButton("−")
+        self.btn_zoom_out.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_zoom_out.setFixedSize(24, 22)
+        self.btn_zoom_out.setToolTip(t("Reducir tamaño de cartas"))
+        self.btn_zoom_out.setStyleSheet(zoom_step_btn_style)
+        self.btn_zoom_out.clicked.connect(lambda: self._step_zoom(-CARD_ZOOM_STEP_PCT))
+        layout.addWidget(self.btn_zoom_out)
+
+        self.btn_zoom_reset = QPushButton(f"{self._active_zoom}%")
+        self.btn_zoom_reset.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_zoom_reset.setFixedSize(44, 22)
+        self.btn_zoom_reset.setToolTip(t("Restablecer tamaño normal (100%)"))
+        self.btn_zoom_reset.clicked.connect(self._reset_zoom)
+        layout.addWidget(self.btn_zoom_reset)
+
+        self.btn_zoom_in = QPushButton("+")
+        self.btn_zoom_in.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_zoom_in.setFixedSize(24, 22)
+        self.btn_zoom_in.setToolTip(t("Aumentar tamaño de cartas"))
+        self.btn_zoom_in.setStyleSheet(zoom_step_btn_style)
+        self.btn_zoom_in.clicked.connect(lambda: self._step_zoom(CARD_ZOOM_STEP_PCT))
+        layout.addWidget(self.btn_zoom_in)
 
         self._refresh_mode_ui()
         self._refresh_type_styles()
@@ -258,16 +300,25 @@ class EnergyTypeFilterBar(QFrame):
         self._refresh_gen_styles()
         self._refresh_mode_ui()
 
-    def _on_zoom_clicked(self, size_key: str):
-        if self._active_zoom == size_key:
+    def _step_zoom(self, delta: int):
+        new_zoom = clamp_card_zoom_pct(self._active_zoom + delta)
+        if new_zoom == self._active_zoom:
             return
-        self._active_zoom = size_key
+        self._active_zoom = new_zoom
         self._refresh_zoom_styles()
-        self.zoom_changed.emit(size_key)
+        self.zoom_changed.emit(self._active_zoom)
 
-    def set_active_zoom(self, size_key: str):
-        if size_key in self._zoom_buttons and self._active_zoom != size_key:
-            self._active_zoom = size_key
+    def _reset_zoom(self):
+        if self._active_zoom == CARD_ZOOM_DEFAULT_PCT:
+            return
+        self._active_zoom = CARD_ZOOM_DEFAULT_PCT
+        self._refresh_zoom_styles()
+        self.zoom_changed.emit(self._active_zoom)
+
+    def set_active_zoom(self, zoom_pct: int):
+        clamped = clamp_card_zoom_pct(zoom_pct)
+        if self._active_zoom != clamped:
+            self._active_zoom = clamped
             self._refresh_zoom_styles()
 
     def _apply_pill_styles(self, buttons_map: dict, active_val):
@@ -311,36 +362,42 @@ class EnergyTypeFilterBar(QFrame):
         self._apply_pill_styles(self._gen_buttons, self._active_generation)
 
     def _refresh_zoom_styles(self):
-        for key, btn in self._zoom_buttons.items():
-            is_active = (key == self._active_zoom)
-            if is_active:
-                btn.setStyleSheet("""
-                    QPushButton {
-                        background-color: #f56b7b;
-                        color: #ffffff;
-                        font-size: 10px;
-                        font-weight: 700;
-                        border: 1.5px solid #e05263;
-                        border-radius: 8px;
-                        padding: 0px 8px;
-                    }
-                """)
-            else:
-                btn.setStyleSheet("""
-                    QPushButton {
-                        background-color: #ffffff;
-                        color: #5a2a3a;
-                        font-size: 10px;
-                        font-weight: 600;
-                        border: 1px solid #f2b8c3;
-                        border-radius: 8px;
-                        padding: 0px 8px;
-                    }
-                    QPushButton:hover {
-                        background-color: #ffdfe6;
-                        border-color: #f56b7b;
-                    }
-                """)
+        self.btn_zoom_reset.setText(f"{self._active_zoom}%")
+        self.btn_zoom_out.setEnabled(self._active_zoom > CARD_ZOOM_MIN_PCT)
+        self.btn_zoom_in.setEnabled(self._active_zoom < CARD_ZOOM_MAX_PCT)
+
+        is_custom = (self._active_zoom != CARD_ZOOM_DEFAULT_PCT)
+        if is_custom:
+            self.btn_zoom_reset.setStyleSheet("""
+                QPushButton {
+                    background-color: #f56b7b;
+                    color: #ffffff;
+                    font-size: 10px;
+                    font-weight: 700;
+                    border: 1.5px solid #e05263;
+                    border-radius: 8px;
+                    padding: 0px 4px;
+                }
+                QPushButton:hover {
+                    background-color: #e05263;
+                }
+            """)
+        else:
+            self.btn_zoom_reset.setStyleSheet("""
+                QPushButton {
+                    background-color: #ffffff;
+                    color: #5a2a3a;
+                    font-size: 10px;
+                    font-weight: 700;
+                    border: 1px solid #f2b8c3;
+                    border-radius: 8px;
+                    padding: 0px 4px;
+                }
+                QPushButton:hover {
+                    background-color: #ffdfe6;
+                    border-color: #f56b7b;
+                }
+            """)
 
 
 def classify_rarity_tier(rarity_text: str | None) -> tuple[str, str, str]:
@@ -390,13 +447,32 @@ class RaritySymbolBadge(QWidget):
 
     def __init__(self, rarity_text: str | None, parent=None):
         super().__init__(parent)
-        self.rarity_text = rarity_text or ""
-        self.shape_key, self.color_hex, self.tier_label = classify_rarity_tier(rarity_text)
-        w = 26 if self.shape_key == "double_star" else 20
-        self.setFixedSize(w, 20)
+        self.rarity_text = ""
+        self.shape_key = "circle"
+        self.color_hex = "#cbd5e1"
+        self.tier_label = "Común"
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+        self.set_rarity(rarity_text)
+
+    def set_rarity(self, rarity_text: str | None):
+        new_text = rarity_text or ""
+        shape_key, color_hex, tier_label = classify_rarity_tier(rarity_text)
+        changed = (
+            new_text != self.rarity_text
+            or shape_key != self.shape_key
+            or color_hex != self.color_hex
+        )
+        self.rarity_text = new_text
+        self.shape_key = shape_key
+        self.color_hex = color_hex
+        self.tier_label = tier_label
+        w = 26 if self.shape_key == "double_star" else 20
+        if self.width() != w or self.height() != 20:
+            self.setFixedSize(w, 20)
         desc = f"{self.rarity_text} ({self.tier_label})" if self.rarity_text else self.tier_label
         self.setToolTip(f"{t('Rareza')}: {desc}")
+        if changed:
+            self.update()
 
     def paintEvent(self, event):
         painter = QPainter(self)

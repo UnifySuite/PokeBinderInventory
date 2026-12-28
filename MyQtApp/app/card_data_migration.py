@@ -7,7 +7,7 @@ import sqlite3
 import time
 from typing import Any
 
-CARD_DATA_MIGRATION_VERSION = 73
+CARD_DATA_MIGRATION_VERSION = 74
 
 VALID_STAGES = ("Basic", "Stage 1", "Stage 2", "Baby", "Restored", "Ninguno")
 
@@ -122,11 +122,14 @@ def normalize_cards_database(db_path: str, force: bool = False) -> dict[str, Any
 
         updates: dict[str, int] = {}
 
-        # 0. Asegurar columna `tag`, índice y valor por defecto 'Desconocido'
+        # 0. Asegurar columna `tag`, `image_url`, índice y valor por defecto 'Desconocido'
         cols = {row[1] for row in cur.execute("PRAGMA table_info(Cartas)").fetchall()}
         if "tag" not in cols:
             cur.execute("ALTER TABLE Cartas ADD COLUMN tag VARCHAR DEFAULT 'Desconocido'")
+        if "image_url" not in cols:
+            cur.execute("ALTER TABLE Cartas ADD COLUMN image_url VARCHAR")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_cartas_tag ON Cartas(tag)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_cartas_id_api_idioma ON Cartas(id_api, idioma)")
 
         cur.execute(
             """
@@ -323,15 +326,20 @@ def normalize_cards_database(db_path: str, force: bool = False) -> dict[str, Any
         vunion_by_name = max(0, cur.rowcount)
         updates["especial_by_name_suffix"] = vmax_by_name + vstar_by_name + vunion_by_name
 
-        # 7. En `type`: normalizar 'Electric' -> 'Lightning'.
+        # 7. En `type`: normalizar 'Electric' -> 'Lightning', 'Dark' -> 'Darkness', 'Steel' -> 'Metal'.
         cur.execute(
             """
             UPDATE Cartas
-            SET type = 'Lightning'
-            WHERE type = 'Electric'
+            SET type = CASE type
+                WHEN 'Electric' THEN 'Lightning'
+                WHEN 'Dark' THEN 'Darkness'
+                WHEN 'Steel' THEN 'Metal'
+                ELSE type
+            END
+            WHERE type IN ('Electric', 'Dark', 'Steel')
             """
         )
-        updates["type_electric_to_lightning"] = max(0, cur.rowcount)
+        updates["type_normalized"] = max(0, cur.rowcount)
 
         # 8. Propagación multilingüe por `id_api` desde la fila `idioma='en'` hacia el resto de idiomas.
         cur.execute("CREATE INDEX IF NOT EXISTS idx_cartas_id_api ON Cartas(id_api)")
@@ -415,5 +423,241 @@ def normalize_cards_database(db_path: str, force: bool = False) -> dict[str, Any
         result["total_updates"] = sum(updates.values())
         result["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
         return result
+    finally:
+        conn.close()
+
+
+def sync_catalog_from_seed_db(seed_db_path: str, user_db_path: str) -> dict[str, Any]:
+    """
+    Fusiona de forma no destructiva las cartas nuevas, metadatos faltantes y URLs de imagen
+    desde `seed_db_path` (catálogo empaquetado actualizado) hacia `user_db_path` (%LOCALAPPDATA%),
+    sin modificar jamás Usuarios, colecciones (usuario_carta), categorías ni mazos.
+    """
+    t0 = time.perf_counter()
+    res: dict[str, Any] = {
+        "applied": False,
+        "inserted": 0,
+        "updated_meta": 0,
+        "updated_images": 0,
+        "elapsed_ms": 0.0,
+    }
+    if not seed_db_path or not user_db_path:
+        return res
+    if not os.path.exists(seed_db_path) or not os.path.exists(user_db_path):
+        return res
+    if os.path.abspath(seed_db_path) == os.path.abspath(user_db_path):
+        return res
+
+    conn = sqlite3.connect(user_db_path)
+    try:
+        cur = conn.cursor()
+        has_cartas = cur.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Cartas'"
+        ).fetchone()
+        if not has_cartas:
+            return res
+
+        # Asegurar columna image_url en destino
+        dst_cols = {row[1] for row in cur.execute("PRAGMA table_info(Cartas)").fetchall()}
+        if "image_url" not in dst_cols:
+            cur.execute("ALTER TABLE Cartas ADD COLUMN image_url VARCHAR")
+            dst_cols.add("image_url")
+        if "tag" not in dst_cols:
+            cur.execute("ALTER TABLE Cartas ADD COLUMN tag VARCHAR DEFAULT 'Desconocido'")
+            dst_cols.add("tag")
+        if "generacion" not in dst_cols:
+            cur.execute("ALTER TABLE Cartas ADD COLUMN generacion VARCHAR")
+            dst_cols.add("generacion")
+        if "pokedex_id" not in dst_cols:
+            cur.execute("ALTER TABLE Cartas ADD COLUMN pokedex_id INTEGER")
+            dst_cols.add("pokedex_id")
+
+        cur.execute("ATTACH DATABASE ? AS seed_db", (seed_db_path,))
+        try:
+            seed_has_cartas = cur.execute(
+                "SELECT 1 FROM seed_db.sqlite_master WHERE type='table' AND name='Cartas'"
+            ).fetchone()
+            if not seed_has_cartas:
+                return res
+
+            seed_cols = {row[1] for row in cur.execute("PRAGMA seed_db.table_info(Cartas)").fetchall()}
+            seed_cnt = int(cur.execute("SELECT COUNT(*) FROM seed_db.Cartas").fetchone()[0] or 0)
+            dst_cnt = int(cur.execute("SELECT COUNT(*) FROM main.Cartas").fetchone()[0] or 0)
+            seed_img_cnt = (
+                int(cur.execute("SELECT COUNT(*) FROM seed_db.Cartas WHERE image_url IS NOT NULL AND image_url != ''").fetchone()[0] or 0)
+                if "image_url" in seed_cols
+                else 0
+            )
+            dst_img_cnt = int(cur.execute("SELECT COUNT(*) FROM main.Cartas WHERE image_url IS NOT NULL AND image_url != ''").fetchone()[0] or 0)
+            seed_tcgdex_cnt = int(cur.execute("SELECT COUNT(*) FROM seed_db.Cartas WHERE set_name = 'TCGDex'").fetchone()[0] or 0)
+            dst_tcgdex_cnt = int(cur.execute("SELECT COUNT(*) FROM main.Cartas WHERE set_name = 'TCGDex'").fetchone()[0] or 0)
+
+            # Asegurar tabla de imágenes por variante en destino y comparar conteo
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS carta_variante_imagenes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id_api VARCHAR NOT NULL,
+                    idioma VARCHAR NOT NULL DEFAULT 'en',
+                    variante VARCHAR NOT NULL,
+                    image_url VARCHAR NOT NULL,
+                    UNIQUE (id_api, idioma, variante)
+                )
+                """
+            )
+            seed_has_var_tbl = bool(
+                cur.execute(
+                    "SELECT 1 FROM seed_db.sqlite_master WHERE type='table' AND name='carta_variante_imagenes'"
+                ).fetchone()
+            )
+            seed_var_cnt = (
+                int(cur.execute("SELECT COUNT(*) FROM seed_db.carta_variante_imagenes").fetchone()[0] or 0)
+                if seed_has_var_tbl
+                else 0
+            )
+            dst_var_cnt = int(cur.execute("SELECT COUNT(*) FROM main.carta_variante_imagenes").fetchone()[0] or 0)
+
+            seed_legacy_vars = (
+                int(cur.execute("SELECT COUNT(*) FROM seed_db.Cartas WHERE variantes_disponibles = 'normal,reverse,holo'").fetchone()[0] or 0)
+                if "variantes_disponibles" in seed_cols
+                else 0
+            )
+            dst_legacy_vars = (
+                int(cur.execute("SELECT COUNT(*) FROM main.Cartas WHERE variantes_disponibles = 'normal,reverse,holo'").fetchone()[0] or 0)
+                if "variantes_disponibles" in dst_cols
+                else 0
+            )
+
+            # Salida rápida (< 5 ms) si el catálogo de usuario ya está igual o más completo
+            if (
+                seed_cnt <= dst_cnt
+                and seed_img_cnt <= dst_img_cnt
+                and seed_tcgdex_cnt >= dst_tcgdex_cnt
+                and seed_var_cnt <= dst_var_cnt
+                and dst_legacy_vars <= seed_legacy_vars
+            ):
+                res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                return res
+
+            if seed_has_var_tbl and seed_var_cnt > 0:
+                cur.execute(
+                    """
+                    INSERT OR REPLACE INTO main.carta_variante_imagenes (id_api, idioma, variante, image_url)
+                    SELECT id_api, idioma, variante, image_url FROM seed_db.carta_variante_imagenes
+                    """
+                )
+                res["inserted_variants"] = max(0, cur.rowcount)
+
+            common_cols = [
+                c for c in (
+                    "id_api", "idioma", "nombre", "type", "price", "rarity", "number",
+                    "set_id", "set_name", "stage", "especial_type", "trainer", "edition",
+                    "tag", "variantes_disponibles", "generacion", "pokedex_id", "image_url",
+                )
+                if c in dst_cols and c in seed_cols
+            ]
+            cols_sql = ", ".join(common_cols)
+            cur.execute(
+                f"INSERT OR IGNORE INTO main.Cartas ({cols_sql}) SELECT {cols_sql} FROM seed_db.Cartas"
+            )
+            res["inserted"] = max(0, cur.rowcount)
+
+            # Enriquecer / actualizar image_url faltantes o mejoradas (oficiales JP/TW/CHS)
+            if "image_url" in seed_cols:
+                cur.execute(
+                    """
+                    UPDATE main.Cartas
+                    SET image_url = s.image_url
+                    FROM seed_db.Cartas AS s
+                    WHERE s.id_api = main.Cartas.id_api
+                      AND COALESCE(s.idioma, 'es') = COALESCE(main.Cartas.idioma, 'es')
+                      AND s.image_url IS NOT NULL AND s.image_url != ''
+                      AND (
+                          main.Cartas.image_url IS NULL
+                          OR main.Cartas.image_url = ''
+                          OR (
+                              main.Cartas.image_url != s.image_url
+                              AND (
+                                  s.image_url LIKE 'https://asia.pokemon-card.com/%'
+                                  OR s.image_url LIKE 'https://www.pokemon-card.com/%'
+                                  OR s.image_url LIKE 'https://raw.githubusercontent.com/duanxr/%'
+                              )
+                          )
+                      )
+                    """
+                )
+                res["updated_images"] = max(0, cur.rowcount)
+
+            # Enriquecer metadatos faltantes (set_name='TCGDex', type='Desconocido', rarity='Desconocida', pokedex_id, generacion)
+            cur.execute(
+                """
+                UPDATE main.Cartas
+                SET set_name = CASE
+                        WHEN (main.Cartas.set_name IS NULL OR main.Cartas.set_name IN ('', 'N/A', 'TCGDex'))
+                             AND s.set_name IS NOT NULL AND s.set_name NOT IN ('', 'N/A', 'TCGDex')
+                        THEN s.set_name ELSE main.Cartas.set_name END,
+                    type = CASE
+                        WHEN (main.Cartas.type IS NULL OR main.Cartas.type IN ('', 'Desconocido'))
+                             AND s.type IS NOT NULL AND s.type NOT IN ('', 'Desconocido')
+                        THEN s.type ELSE main.Cartas.type END,
+                    rarity = CASE
+                        WHEN (main.Cartas.rarity IS NULL OR main.Cartas.rarity IN ('', 'Desconocida', 'Desconocido'))
+                             AND s.rarity IS NOT NULL AND s.rarity NOT IN ('', 'Desconocida', 'Desconocido')
+                        THEN s.rarity ELSE main.Cartas.rarity END,
+                    stage = CASE
+                        WHEN (main.Cartas.stage IS NULL OR main.Cartas.stage IN ('', 'Ninguno', 'Desconocido'))
+                             AND s.stage IS NOT NULL AND s.stage NOT IN ('', 'Ninguno', 'Desconocido')
+                        THEN s.stage ELSE main.Cartas.stage END,
+                    especial_type = CASE
+                        WHEN (main.Cartas.especial_type IS NULL OR main.Cartas.especial_type IN ('', 'Normal', 'Ninguno'))
+                             AND s.especial_type IS NOT NULL AND s.especial_type NOT IN ('', 'Normal', 'Ninguno')
+                        THEN s.especial_type ELSE main.Cartas.especial_type END,
+                    trainer = CASE
+                        WHEN (main.Cartas.trainer IS NULL OR main.Cartas.trainer IN ('', 'Ninguno', 'Desconocido'))
+                             AND s.trainer IS NOT NULL AND s.trainer NOT IN ('', 'Ninguno', 'Desconocido')
+                        THEN s.trainer ELSE main.Cartas.trainer END,
+                    generacion = COALESCE(main.Cartas.generacion, s.generacion),
+                    pokedex_id = COALESCE(main.Cartas.pokedex_id, s.pokedex_id),
+                    variantes_disponibles = CASE
+                        WHEN s.variantes_disponibles IS NOT NULL
+                             AND s.variantes_disponibles != ''
+                             AND s.variantes_disponibles != 'normal,reverse,holo'
+                        THEN s.variantes_disponibles
+                        ELSE main.Cartas.variantes_disponibles
+                    END
+                FROM seed_db.Cartas AS s
+                WHERE s.id_api = main.Cartas.id_api
+                  AND COALESCE(s.idioma, 'es') = COALESCE(main.Cartas.idioma, 'es')
+                  AND (
+                      ((main.Cartas.set_name IS NULL OR main.Cartas.set_name IN ('', 'N/A', 'TCGDex'))
+                       AND s.set_name IS NOT NULL AND s.set_name NOT IN ('', 'N/A', 'TCGDex'))
+                      OR ((main.Cartas.type IS NULL OR main.Cartas.type IN ('', 'Desconocido'))
+                          AND s.type IS NOT NULL AND s.type NOT IN ('', 'Desconocido'))
+                      OR ((main.Cartas.rarity IS NULL OR main.Cartas.rarity IN ('', 'Desconocida', 'Desconocido'))
+                          AND s.rarity IS NOT NULL AND s.rarity NOT IN ('', 'Desconocida', 'Desconocido'))
+                      OR (main.Cartas.pokedex_id IS NULL AND s.pokedex_id IS NOT NULL)
+                      OR ((main.Cartas.generacion IS NULL OR main.Cartas.generacion = '') AND s.generacion IS NOT NULL AND s.generacion != '')
+                      OR (s.variantes_disponibles IS NOT NULL
+                          AND s.variantes_disponibles != ''
+                          AND s.variantes_disponibles != 'normal,reverse,holo'
+                          AND COALESCE(main.Cartas.variantes_disponibles, 'normal,reverse,holo') != s.variantes_disponibles)
+                  )
+                """
+            )
+            res["updated_meta"] = max(0, cur.rowcount)
+
+            conn.commit()
+            res["applied"] = True
+        finally:
+            try:
+                cur.execute("DETACH DATABASE seed_db")
+            except Exception:
+                pass
+
+        res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        return res
+    except Exception as e:
+        print(f"Error fusionando catálogo desde semilla: {e}")
+        return res
     finally:
         conn.close()

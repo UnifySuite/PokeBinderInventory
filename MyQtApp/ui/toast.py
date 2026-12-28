@@ -50,9 +50,12 @@ class ToastNotificationWidget(QWidget):
         
         self.hide()
 
-    def show_toast(self, message: str, toast_type: str = "info", duration_ms: int = 2500):
+    def show_toast(self, message: str, toast_type: str = "info", duration_ms: int = 2500, silent: bool = False):
         try:
             self._hide_timer.stop()
+            if not silent:
+                from MyQtApp.ui.alerts import play_ui_chime
+                play_ui_chime(toast_type)
             
             # Iconos y estilos según tipo
             if toast_type == "wait" or toast_type == "warning":

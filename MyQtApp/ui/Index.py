@@ -9,7 +9,9 @@ from PyQt6.QtGui import QFont, QIcon, QPixmap, QPainter
 from PyQt6.QtMultimedia import QSoundEffect, QMediaPlayer, QAudioOutput
 import os
 
-from MyQtApp.config import SOUNDS_DIR, IMAGES_DIR, ICONS_DIR, load_settings, get_music_track_path
+from MyQtApp.config import (
+    SOUNDS_DIR, IMAGES_DIR, ICONS_DIR, load_settings, get_music_track_path, normalize_variant_name
+)
 from MyQtApp.app.db_services import agregar_cartas_usuario, eliminar_cartas_usuario
 
 from .Galeria import GaleriaCartas
@@ -341,6 +343,8 @@ class MainWindow(QWidget):
         ajustes.music_track_changed.connect(self.cambiar_musica)
         ajustes.animations_toggled.connect(self.toggle_animaciones)
         ajustes.card_size_changed.connect(self.actualizar_tamano_cartas)
+        if hasattr(ajustes, 'screen_mode_changed'):
+            ajustes.screen_mode_changed.connect(self.apply_screen_mode)
         if hasattr(ajustes, 'currency_changed'):
             ajustes.currency_changed.connect(self.actualizar_moneda_vistas)
         if hasattr(ajustes, 'logout_requested'):
@@ -420,7 +424,38 @@ class MainWindow(QWidget):
         if hasattr(print_view, "cargar_mazo_automatico"):
             print_view.cargar_mazo_automatico(mazo_id)
 
+    def apply_screen_mode(self, mode: str):
+        """Aplica el modo de pantalla ('ventana', 'sin_bordes', 'pantalla_completa') en la ventana principal."""
+        win = self.window() or self
+        if win is None:
+            return
+        mode_norm = str(mode or "ventana").strip().lower()
+        was_frameless = bool(win.windowFlags() & Qt.WindowType.FramelessWindowHint)
+
+        if mode_norm == "pantalla_completa":
+            if was_frameless:
+                win.setWindowFlag(Qt.WindowType.FramelessWindowHint, False)
+            win.showFullScreen()
+        elif mode_norm == "sin_bordes":
+            if win.isFullScreen():
+                win.showNormal()
+            if not was_frameless:
+                win.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
+            win.showMaximized()
+        else:
+            if was_frameless:
+                win.setWindowFlag(Qt.WindowType.FramelessWindowHint, False)
+            win.showMaximized()
+
     def actualizar_tamano_cartas(self, size):
+        try:
+            from MyQtApp.config import load_settings, save_settings, LEGACY_TAMANO_TO_ZOOM_PCT
+            if size in LEGACY_TAMANO_TO_ZOOM_PCT:
+                settings = load_settings()
+                settings["vista_zoom_pct"] = LEGACY_TAMANO_TO_ZOOM_PCT[size]
+                save_settings(settings)
+        except Exception as e:
+            print(f"Error sincronizando vista_zoom_pct: {e}")
         try:
             galeria = self.paginas.widget(0)
             if hasattr(galeria, 'actualizar_galeria'):
@@ -608,9 +643,21 @@ class MainWindow(QWidget):
             self.btn_vaciar.setVisible(is_inside_binder)
 
             if hasattr(self, 'variant_legend_sidebar') and self.variant_legend_sidebar:
-                self.variant_legend_sidebar.setVisible(indice in (1, 2))
+                self.variant_legend_sidebar.setVisible(indice in (0, 1, 2))
         except Exception as e:
             print(f"Error en actualizar_botones_secundarios: {e}")
+
+        if indice == 0:
+            try:
+                from MyQtApp.config import get_card_zoom_pct
+                galeria = self.paginas.widget(0)
+                if (
+                    hasattr(galeria, 'actualizar_galeria')
+                    and getattr(galeria, '_current_zoom_pct', None) != get_card_zoom_pct()
+                ):
+                    galeria.actualizar_galeria()
+            except Exception as e:
+                print(f"Error sincronizando zoom en galeria: {e}")
 
         if indice == 1:
             try:
@@ -796,14 +843,17 @@ class MainWindow(QWidget):
             self._ejecutar_agregar_cartas(galeria_busqueda, cartas_seleccionadas, carpeta_elegida=chosen[0])
 
     def mostrar_mensaje(self, texto, botones=QMessageBox.StandardButton.Ok, cerrar=False):
-        mensaje = QMessageBox(self)
-        mensaje.setWindowTitle("Confirmación" if cerrar else "Información")
-        mensaje.setText(texto)
-        mensaje.setStandardButtons(botones)
-        mensaje.setDefaultButton(QMessageBox.StandardButton.Ok)
-
-        resultado = mensaje.exec()
-        if cerrar and resultado == QMessageBox.StandardButton.Yes:
+        from MyQtApp.ui.alerts import PokeAlertDialog
+        dlg = PokeAlertDialog(
+            title="Confirmación" if cerrar else "Información",
+            text=texto,
+            kind="question" if cerrar else "info",
+            buttons=botones,
+            default_button=QMessageBox.StandardButton.Ok,
+            parent=self,
+        )
+        dlg.exec()
+        if cerrar and dlg.clicked_standard_button == QMessageBox.StandardButton.Yes:
             self.close()
 
     def _on_inventario_qty_changes(self, has_changes: bool):
@@ -846,27 +896,38 @@ class MainWindow(QWidget):
             self.mostrar_mensaje("Selecciona al menos una carta de tu inventario para eliminar.")
             return
 
-        nombres = [c.get('nombre', c.get('id_api')) if isinstance(c, dict) else str(c) for c in cartas]
+        nombres = []
+        for c in cartas:
+            if isinstance(c, dict):
+                nm = c.get("nombre", c.get("id_api"))
+                vr = normalize_variant_name(c.get("variante"))
+                nombres.append(f"{nm} ({vr})" if vr != "Normal" else str(nm))
+            else:
+                nombres.append(str(c))
         has_multi_copies = any(isinstance(c, dict) and int(c.get("cantidad", 1) or 1) > 1 for c in cartas)
 
         delete_mode = "all"
         if has_multi_copies:
-            box = QMessageBox(self)
-            box.setWindowTitle(t("Confirmar eliminación"))
+            from MyQtApp.ui.alerts import ask_custom_buttons_alert
             resumen = ", ".join(nombres[:6]) + (", ..." if len(nombres) > 6 else "")
-            box.setText(
-                f"{t('Tienes cartas seleccionadas con múltiples copias.')}\n\n{resumen}\n\n"
-                f"{t('¿Deseas quitar 1 copia de cada carta o eliminar todas las copias?')}"
+            choice = ask_custom_buttons_alert(
+                self,
+                t("Confirmar eliminación"),
+                (
+                    f"{t('Tienes cartas seleccionadas con múltiples copias.')}\n\n{resumen}\n\n"
+                    f"{t('¿Deseas quitar 1 copia de cada carta o eliminar todas las copias?')}"
+                ),
+                [
+                    ("cancel", t("Cancelar")),
+                    ("all", t("Eliminar todas")),
+                    ("one", t("Quitar 1 copia")),
+                ],
+                kind="warning",
+                default_key="one",
             )
-            btn_one = box.addButton(t("Quitar 1 copia"), QMessageBox.ButtonRole.AcceptRole)
-            btn_all = box.addButton(t("Eliminar todas"), QMessageBox.ButtonRole.DestructiveRole)
-            btn_cancel = box.addButton(t("Cancelar"), QMessageBox.ButtonRole.RejectRole)
-            box.setDefaultButton(btn_one)
-            box.exec()
-            clicked = box.clickedButton()
-            if clicked == btn_cancel or clicked is None:
+            if choice not in ("one", "all"):
                 return
-            delete_mode = "one" if clicked == btn_one else "all"
+            delete_mode = choice
         else:
             texto = f"¿Seguro que quieres eliminar {len(nombres)} carta(s) de tu inventario?\n\n"
             texto += ", ".join(nombres[:6])
@@ -883,7 +944,7 @@ class MainWindow(QWidget):
         if eliminados:
             if hasattr(inventario, "clear_pending_quantities"):
                 del_keys = [
-                    f"{c.get('id_api')}:{c.get('idioma') or language_manager.current_language}"
+                    f"{c.get('id_api')}:{c.get('idioma') or language_manager.current_language}:{normalize_variant_name(c.get('variante'))}"
                     for c in cartas if isinstance(c, dict) and c.get("id_api")
                 ]
                 inventario.clear_pending_quantities(del_keys)

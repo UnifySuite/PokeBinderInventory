@@ -37,3 +37,6 @@ backups/
 assets/images/
 assets/images_hd/
 assets/images_webp/
+
+# Rust build artifacts
+rust_core/target/

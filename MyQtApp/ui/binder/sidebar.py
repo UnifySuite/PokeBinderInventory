@@ -9,7 +9,7 @@ from PyQt6.QtCore import Qt, QPoint, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QPalette
 from sqlalchemy import and_, func
 
-from MyQtApp.config import IMAGES_DIR
+from MyQtApp.config import IMAGES_DIR, normalize_variant_name, parse_card_variants
 from MyQtApp.session import SessionLocal
 from MyQtApp.models import Cartas, UsuarioCarta
 from MyQtApp.app.getImgs import get_pixmap_from_zip, get_webp_pixmap, get_card_placeholder_pixmap
@@ -22,6 +22,7 @@ from MyQtApp.ui.toast import show_toast
 
 
 class InventorySidebar(QWidget):
+    CARTAS_POR_PAGINA = 30
     card_removed_from_binder = pyqtSignal(str)  # emits source_slot (e.g. "0_3")
 
     def __init__(self, usuario, binder_view=None, parent=None):
@@ -30,7 +31,9 @@ class InventorySidebar(QWidget):
         self.binder_view = binder_view
         self.coleccion_activa = None  # None = Todas las colecciones
         self.orden_activo = None      # None | "rarity" | "type" | "idioma" | "pokedex" | "cantidad"
-        self._card_items_by_key: dict[tuple[str, str], list[dict]] = {}
+        self.current_page = 0
+        self.total_cartas = 0
+        self._card_items_by_key: dict[tuple[str, str, str], list[dict]] = {}
         self.setAcceptDrops(True)
 
         layout = QVBoxLayout(self)
@@ -70,7 +73,7 @@ class InventorySidebar(QWidget):
         self.timer_busqueda = QTimer()
         self.timer_busqueda.setSingleShot(True)
         self.timer_busqueda.setInterval(300)
-        self.timer_busqueda.timeout.connect(self.load_cards)
+        self.timer_busqueda.timeout.connect(self._reset_page_and_load)
         self.buscador.textChanged.connect(lambda: self.timer_busqueda.start())
         layout.addWidget(self.buscador)
 
@@ -129,7 +132,57 @@ class InventorySidebar(QWidget):
         self.cards_layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
 
         self.scroll.setWidget(self.container)
-        layout.addWidget(self.scroll)
+        layout.addWidget(self.scroll, stretch=1)
+
+        # Barra compacta de paginación (límite 30 cartas por página)
+        pag_row = QHBoxLayout()
+        pag_row.setContentsMargins(0, 2, 0, 0)
+        pag_row.setSpacing(6)
+
+        pag_btn_style = """
+            QPushButton {
+                background-color: #ffd6e0;
+                color: #3b1723;
+                border-radius: 7px;
+                padding: 3px 10px;
+                font-weight: 800;
+                font-size: 12px;
+                border: 1.2px solid #e08fa0;
+                min-height: 26px;
+            }
+            QPushButton:hover {
+                background-color: #f7a8b8;
+                border-color: #d44854;
+            }
+            QPushButton:disabled {
+                background-color: #f8e8ec;
+                color: #b898a2;
+                border-color: #ecd0d8;
+            }
+        """
+
+        self.btn_prev_page = QPushButton("◀")
+        self.btn_prev_page.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_prev_page.setToolTip(t("Anterior"))
+        self.btn_prev_page.setStyleSheet(pag_btn_style)
+        self.btn_prev_page.clicked.connect(self._prev_page)
+
+        self.lbl_page = QLabel("1 / 1")
+        self.lbl_page.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_page.setStyleSheet(
+            "font-size: 11px; font-weight: 700; color: #5a2a3a; border: none; background: transparent;"
+        )
+
+        self.btn_next_page = QPushButton("▶")
+        self.btn_next_page.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_next_page.setToolTip(t("Siguiente"))
+        self.btn_next_page.setStyleSheet(pag_btn_style)
+        self.btn_next_page.clicked.connect(self._next_page)
+
+        pag_row.addWidget(self.btn_prev_page)
+        pag_row.addWidget(self.lbl_page, 1)
+        pag_row.addWidget(self.btn_next_page)
+        layout.addLayout(pag_row)
 
         self.load_cards()
 
@@ -210,13 +263,30 @@ class InventorySidebar(QWidget):
 
         menu.exec(self.btn_coleccion.mapToGlobal(QPoint(0, self.btn_coleccion.height() + 2)))
 
+    def _reset_page_and_load(self):
+        self.current_page = 0
+        self.load_cards()
+
+    def _prev_page(self):
+        if self.current_page > 0:
+            self.current_page -= 1
+            self.load_cards()
+            self.scroll.verticalScrollBar().setValue(0)
+
+    def _next_page(self):
+        total_pages = max(1, (self.total_cartas + self.CARTAS_POR_PAGINA - 1) // self.CARTAS_POR_PAGINA)
+        if self.current_page < total_pages - 1:
+            self.current_page += 1
+            self.load_cards()
+            self.scroll.verticalScrollBar().setValue(0)
+
     def _seleccionar_coleccion_filtro(self, coleccion):
         self.coleccion_activa = coleccion
         if coleccion:
             self.btn_coleccion.setToolTip(f"{t('Colección')}: {coleccion}")
         else:
             self.btn_coleccion.setToolTip(t("Colección"))
-        self.load_cards()
+        self._reset_page_and_load()
 
     def _mostrar_menu_ordenar(self):
         """Despliega menú para ordenar las cartas por Rareza, Energía, Idioma, Pokedex y Cantidad."""
@@ -249,7 +319,7 @@ class InventorySidebar(QWidget):
             self.orden_activo = None
         else:
             self.orden_activo = clave_orden
-        self.load_cards()
+        self._reset_page_and_load()
 
     def retranslate_ui(self):
         self.header.setText(t("Colección"))
@@ -287,14 +357,14 @@ class InventorySidebar(QWidget):
         """Crea el widget de carta individual con su idioma, variante y contador de copias disponibles (Issues #24 y #43)."""
         id_api = carta.id_api
         card_lang = getattr(carta, "idioma", None) or "es"
-        variante = variante_db or "Normal"
+        variante = normalize_variant_name(variante_db or "Normal")
         nombre = carta.nombre or ""
         nombre_archivo = nombre.lower().replace(" ", "_")
         card_size = (120, 170)
 
-        pixmap = get_webp_pixmap(id_api, nombre, card_lang, size=card_size, allow_lang_fallback=False)
+        pixmap = get_webp_pixmap(id_api, nombre, card_lang, size=card_size, allow_lang_fallback=False, variante=variante)
         if not pixmap:
-            pixmap = get_webp_pixmap(id_api, nombre, card_lang, size=card_size, allow_lang_fallback=True)
+            pixmap = get_webp_pixmap(id_api, nombre, card_lang, size=card_size, allow_lang_fallback=True, variante=variante)
         if not pixmap:
             pixmap = get_pixmap_from_zip(nombre_archivo, size=card_size, id_api=id_api)
         if not pixmap:
@@ -323,13 +393,21 @@ class InventorySidebar(QWidget):
             dim_overlay.raise_()
 
         # Botón vertical de variante (arriba a la izquierda)
-        variant_badge = VariantBadgeButton(id_api, variante, card_lbl)
+        allowed_vars = parse_card_variants(
+            getattr(carta, "variantes_disponibles", None),
+            rarity=getattr(carta, "rarity", None),
+            especial_type=getattr(carta, "especial_type", None),
+            idioma=card_lang,
+            set_id=getattr(carta, "set_id", None),
+        )
+        variant_badge = VariantBadgeButton(id_api, variante, card_lbl, allowed_variants=allowed_vars)
         variant_badge.move(3, 3)
         variant_badge.raise_()
 
         def _on_var_changed(_cid, nueva_var):
-            card_lbl.variante = nueva_var
-            self._actualizar_variante_bd(id_api, card_lang, nueva_var)
+            old_var = card_lbl.variante
+            card_lbl.variante = normalize_variant_name(nueva_var)
+            self._actualizar_variante_bd(id_api, card_lang, card_lbl.variante, old_variante=old_var)
 
         variant_badge.variant_changed.connect(_on_var_changed)
 
@@ -361,12 +439,12 @@ class InventorySidebar(QWidget):
         rarity_str = carta.rarity or "N/A"
         price_val = f"${carta.price:.2f}" if (carta.price and carta.price > 0) else "N/A"
         card_lbl.setToolTip(
-            f"<b>{nombre}</b><br/>ID: {id_api}<br/>Idioma: {card_lang.upper()}<br/>"
+            f"<b>{nombre}</b> ({variante})<br/>ID: {id_api}<br/>Idioma: {card_lang.upper()}<br/>"
             f"Copias disponibles: {rem_val} / {owned_val}<br/>"
             f"Tipo: {type_str}<br/>Rareza: {rarity_str}<br/>Precio: {price_val} USD"
         )
 
-        self._card_items_by_key.setdefault((str(id_api), str(card_lang)), []).append({
+        self._card_items_by_key.setdefault((str(id_api), str(card_lang), str(variante)), []).append({
             "widget": card_lbl,
             "copies_badge": copies_badge,
             "dim_overlay": dim_overlay,
@@ -396,8 +474,10 @@ class InventorySidebar(QWidget):
         if self.binder_view and hasattr(self.binder_view, "get_used_card_counts_across_all_binders"):
             exact_used, no_lang_used = self.binder_view.get_used_card_counts_across_all_binders()
 
-        for (id_api, c_lang), entries in self._card_items_by_key.items():
-            used_val = exact_used.get((id_api, c_lang), 0) + no_lang_used.get(id_api, 0)
+        for (id_api, c_lang, c_var), entries in self._card_items_by_key.items():
+            used_val = exact_used.get((id_api, c_lang, c_var), 0) + (
+                no_lang_used.get(id_api, 0) if c_var == "Normal" else 0
+            )
             for meta in entries:
                 card_lbl = meta["widget"]
                 owned_val = meta["owned_val"]
@@ -422,27 +502,29 @@ class InventorySidebar(QWidget):
                 copies_badge.raise_()
 
                 card_lbl.setToolTip(
-                    f"<b>{meta['nombre']}</b><br/>ID: {id_api}<br/>Idioma: {c_lang.upper()}<br/>"
+                    f"<b>{meta['nombre']}</b> ({c_var})<br/>ID: {id_api}<br/>Idioma: {c_lang.upper()}<br/>"
                     f"Copias disponibles: {rem_val} / {owned_val}<br/>"
                     f"Tipo: {meta['type_str']}<br/>Rareza: {meta['rarity_str']}<br/>Precio: {meta['price_val']} USD"
                 )
 
-    def _actualizar_variante_bd(self, id_api: str, card_lang: str, nueva_variante: str):
+    def _actualizar_variante_bd(self, id_api: str, card_lang: str, nueva_variante: str, old_variante: str | None = None):
+        nueva_norm = normalize_variant_name(nueva_variante)
+        old_norm = normalize_variant_name(old_variante) if old_variante else None
         session = SessionLocal()
         try:
-            rel = (
-                session.query(UsuarioCarta)
-                .filter(
-                    UsuarioCarta.usuario_nombre == self.usuario,
-                    UsuarioCarta.carta_id == id_api,
-                    func.coalesce(UsuarioCarta.idioma, "es") == card_lang,
-                )
-                .first()
+            q = session.query(UsuarioCarta).filter(
+                UsuarioCarta.usuario_nombre == self.usuario,
+                UsuarioCarta.carta_id == id_api,
+                func.coalesce(UsuarioCarta.idioma, "es") == card_lang,
             )
+            if old_norm:
+                q = q.filter(func.coalesce(UsuarioCarta.variante, "Normal") == old_norm)
+            rel = q.first()
             if rel:
-                rel.variante = nueva_variante
+                rel.variante = nueva_norm
                 session.commit()
-                show_toast(f"Variante actualizada: {nueva_variante}", "info")
+                show_toast(f"Variante actualizada: {nueva_norm}", "info")
+                self.load_cards()
         except Exception as e:
             session.rollback()
             print(f"Error actualizando variante desde sidebar de binder: {e}")
@@ -502,24 +584,53 @@ class InventorySidebar(QWidget):
             if self.binder_view and hasattr(self.binder_view, "get_used_card_counts_across_all_binders"):
                 exact_used, no_lang_used = self.binder_view.get_used_card_counts_across_all_binders()
 
-            # Limpiar área de cartas e índice in-place
-            self._card_items_by_key.clear()
-            for i in reversed(range(self.cards_layout.count())):
-                item = self.cards_layout.itemAt(i)
-                if item and item.widget():
-                    item.widget().deleteLater()
-
+            # Filtrar cartas con copias disponibles antes de paginar (límite 30 por página)
+            available_items = []
             for carta, variante_db, cantidad_db in rows:
                 c_lang = getattr(carta, "idioma", None) or "es"
+                c_var = normalize_variant_name(variante_db or "Normal")
                 owned_val = max(1, int(cantidad_db or 1))
-                used_val = exact_used.get((carta.id_api, c_lang), 0) + no_lang_used.get(carta.id_api, 0)
-                rem_val = max(0, owned_val - used_val)
-                item_widget = self._create_single_card_widget(
-                    carta, variante_db, owned_qty=owned_val, remaining_qty=rem_val
+                used_val = exact_used.get((carta.id_api, c_lang, c_var), 0) + (
+                    no_lang_used.get(carta.id_api, 0) if c_var == "Normal" else 0
                 )
-                if item_widget:
-                    self.cards_layout.addWidget(item_widget, alignment=Qt.AlignmentFlag.AlignHCenter)
-                    item_widget.setVisible(rem_val > 0)
+                rem_val = max(0, owned_val - used_val)
+                if rem_val > 0:
+                    available_items.append((carta, c_var, owned_val, rem_val))
+
+            self.total_cartas = len(available_items)
+            total_pages = max(1, (self.total_cartas + self.CARTAS_POR_PAGINA - 1) // self.CARTAS_POR_PAGINA)
+            if self.current_page >= total_pages:
+                self.current_page = total_pages - 1
+
+            start_idx = self.current_page * self.CARTAS_POR_PAGINA
+            page_items = available_items[start_idx : start_idx + self.CARTAS_POR_PAGINA]
+
+            self.container.setUpdatesEnabled(False)
+            try:
+                # Limpiar área de cartas e índice in-place
+                self._card_items_by_key.clear()
+                for i in reversed(range(self.cards_layout.count())):
+                    item = self.cards_layout.itemAt(i)
+                    if item and item.widget():
+                        w = item.widget()
+                        w.hide()
+                        w.setParent(None)
+                        w.deleteLater()
+
+                for carta, c_var, owned_val, rem_val in page_items:
+                    item_widget = self._create_single_card_widget(
+                        carta, c_var, owned_qty=owned_val, remaining_qty=rem_val
+                    )
+                    if item_widget:
+                        self.cards_layout.addWidget(item_widget, alignment=Qt.AlignmentFlag.AlignHCenter)
+                        item_widget.setVisible(True)
+            finally:
+                self.container.setUpdatesEnabled(True)
+
+            if hasattr(self, "lbl_page"):
+                self.lbl_page.setText(f"{self.current_page + 1} / {total_pages}")
+                self.btn_prev_page.setEnabled(self.current_page > 0)
+                self.btn_next_page.setEnabled(self.current_page < total_pages - 1)
         finally:
             session.close()
 

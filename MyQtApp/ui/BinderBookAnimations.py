@@ -1,8 +1,8 @@
 import math
 import os
-from PyQt6.QtWidgets import QWidget, QHBoxLayout, QApplication
+from PyQt6.QtWidgets import QWidget, QHBoxLayout, QApplication, QSizePolicy
 from PyQt6.QtCore import (
-    Qt, QRect, QRectF, QPoint, QPointF, QVariantAnimation,
+    Qt, QRect, QRectF, QPoint, QPointF, QSize, QVariantAnimation,
     QEasingCurve, pyqtSignal, QUrl, QMimeData
 )
 from PyQt6.QtGui import (
@@ -259,11 +259,25 @@ class BinderSpreadFrame(QWidget):
         self._drag_direction = 0
         self._drag_turn_enabled = True
         self.setMouseTracking(True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         self.spread_layout = QHBoxLayout(self)
         self.spread_layout.setSpacing(44)
         self.spread_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.spread_layout.setContentsMargins(24, 18, 24, 18)
+
+    def minimumSizeHint(self) -> QSize:
+        # Permitir que el contenedor padre se encoja libremente al redimensionar la ventana
+        return QSize(320, 260)
+
+    def sizeHint(self) -> QSize:
+        return QSize(640, 420)
+
+    def set_spine_spacing(self, spacing: int):
+        sp = max(42, int(spacing))
+        if self.spread_layout.spacing() != sp:
+            self.spread_layout.setSpacing(sp)
+            self.update()
 
     def set_drag_turn_enabled(self, enabled: bool):
         self._drag_turn_enabled = bool(enabled)

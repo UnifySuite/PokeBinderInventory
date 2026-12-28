@@ -23,6 +23,7 @@ hiddenimports = [
     'sqlalchemy.dialects.sqlite',
     'cv2',
     'numpy',
+    'pokebinder_core',
 ]
 
 tmp_ret = collect_all('PyQt6')

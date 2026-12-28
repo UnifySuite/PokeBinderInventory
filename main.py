@@ -216,6 +216,11 @@ class AppWindow(QWidget):
 
         def al_completar_out():
             self.flash_overlay.hide()
+            if nuevo_indice == 1 and hasattr(self, "main_window") and self.main_window is not None:
+                from MyQtApp.config import load_settings
+                saved_mode = str(load_settings().get("modo_pantalla", "ventana") or "ventana").lower()
+                if saved_mode in ("sin_bordes", "pantalla_completa"):
+                    self.main_window.apply_screen_mode(saved_mode)
             if not (self.isMaximized() or self.isFullScreen()):
                 self.center_on_screen()
             self._trans_group = None
@@ -242,68 +247,7 @@ class AppWindow(QWidget):
 
 
 from MyQtApp.ui.toast import init_global_toast, install_global_exception_hook
-
-def ensure_db_schema_up_to_date():
-    import sqlite3
-    from MyQtApp.config import DB_PATH
-    if os.path.exists(DB_PATH):
-        try:
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
-            cur.execute("PRAGMA table_info(usuario_carta)")
-            cols = [row[1] for row in cur.fetchall()]
-            if "variante" not in cols:
-                cur.execute("ALTER TABLE usuario_carta ADD COLUMN variante VARCHAR DEFAULT 'Normal'")
-            if "idioma" not in cols:
-                cur.execute("ALTER TABLE usuario_carta ADD COLUMN idioma VARCHAR DEFAULT 'es'")
-            if "categoria" not in cols:
-                cur.execute("ALTER TABLE usuario_carta ADD COLUMN categoria VARCHAR")
-            if "cantidad" not in cols:
-                cur.execute("ALTER TABLE usuario_carta ADD COLUMN cantidad INTEGER NOT NULL DEFAULT 1")
-            
-            cur.execute("PRAGMA table_info(Cartas)")
-            cols_cartas = [row[1] for row in cur.fetchall()]
-            if "variantes_disponibles" not in cols_cartas:
-                cur.execute("ALTER TABLE Cartas ADD COLUMN variantes_disponibles VARCHAR DEFAULT 'normal,reverse,holo'")
-            if "generacion" not in cols_cartas:
-                cur.execute("ALTER TABLE Cartas ADD COLUMN generacion VARCHAR")
-            if "pokedex_id" not in cols_cartas:
-                cur.execute("ALTER TABLE Cartas ADD COLUMN pokedex_id INTEGER")
-            if "tag" not in cols_cartas:
-                cur.execute("ALTER TABLE Cartas ADD COLUMN tag VARCHAR DEFAULT 'Desconocido'")
-
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_cartas_generacion ON Cartas(generacion)")
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_cartas_pokedex_id ON Cartas(pokedex_id)")
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_cartas_tag ON Cartas(tag)")
-
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS carta_precios (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    carta_id VARCHAR NOT NULL,
-                    fuente VARCHAR NOT NULL,
-                    moneda VARCHAR NOT NULL DEFAULT 'USD',
-                    precio_usd FLOAT NOT NULL DEFAULT 0.0,
-                    precio_original FLOAT NOT NULL DEFAULT 0.0,
-                    precio_low FLOAT,
-                    precio_mid FLOAT,
-                    precio_high FLOAT,
-                    variante VARCHAR DEFAULT 'market',
-                    actualizado_en VARCHAR,
-                    UNIQUE (carta_id, fuente)
-                )
-            """)
-            cur.execute("CREATE INDEX IF NOT EXISTS ix_carta_precios_carta_id ON carta_precios (carta_id)")
-            
-            conn.commit()
-            conn.close()
-
-            from MyQtApp.app.card_data_migration import normalize_cards_database
-            normalize_cards_database(DB_PATH)
-
-            from MyQtApp.app.pokemon_generations import populate_generations_in_db
-            populate_generations_in_db(DB_PATH, force=False)
-        except Exception as e:
-            print(f"Error asegurando esquema DB: {e}")
+from MyQtApp.data.schema import ensure_db_schema_up_to_date, initialize_database
 
 def main():
     smoke_test = "--smoke-test" in sys.argv[1:]
@@ -332,19 +276,12 @@ def main():
     app.setApplicationName("PokeBinder")
     app.setApplicationDisplayName("PokeBinder")
 
+    # Instalar alertas y sonidos propios de PokeBinder (elimina el pitido nativo de Windows)
+    from MyQtApp.ui.alerts import install_custom_alerts
+    install_custom_alerts()
+
     # Inicializar Base de datos (con autorrecuperación si SQLite sufrió daño previo)
-    try:
-        Base.metadata.create_all(bind=engine)
-    except Exception as db_err:
-        print(f"⚠️ Error al inicializar BD ({db_err}); intentando autorrecuperación desde respaldo...")
-        try:
-            engine.dispose()
-        except Exception:
-            pass
-        from MyQtApp.app.backup import ensure_database_integrity_or_recover
-        ensure_database_integrity_or_recover()
-        Base.metadata.create_all(bind=engine)
-    ensure_db_schema_up_to_date()
+    initialize_database()
 
     # Generar respaldo de seguridad preventivo al iniciar
     if not smoke_test:

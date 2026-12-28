@@ -1,0 +1,19 @@
+[package]
+name = "pokebinder_core"
+version = "0.1.0"
+edition = "2021"
+description = "Native Rust acceleration backend for PokeBinderInventory"
+
+[lib]
+name = "pokebinder_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py311"] }
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

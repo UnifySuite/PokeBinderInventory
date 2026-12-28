@@ -11,20 +11,102 @@ import os
 
 from MyQtApp.app.getImgs import (
     get_pixmap_from_zip, get_webp_pixmap, get_card_placeholder_pixmap,
-    has_exact_lang_image, CardImageLoaderManager
+    has_exact_lang_image, CardImageLoaderManager, tcgdex_to_pokemontcg_id,
+    TCGDEX_TO_PTCG_SET_MAP,
 )
 from MyQtApp.app.filtro import (
     sort_filter_values, format_filter_option_label, apply_tag_filter,
     apply_expansion_filter, populate_expansion_combo,
 )
 from MyQtApp.app.price_updater import format_price, get_active_currency
+from MyQtApp.app.pokemon_generations import build_card_name_search_filter
 from MyQtApp.ui.CardWidget import ClickableLabel, CardItemWidget, VariantLegendBar, CardZoomOverlay
+from MyQtApp.ui.card_viewer.widget_pool import CardWidgetPool
 from MyQtApp.ui.FilterVisualBar import EnergyTypeFilterBar
+from sqlalchemy import Integer, cast, func
 from ..session import SessionLocal
 from ..models import Cartas  # tu modelo SQLAlchemy
 
-from MyQtApp.config import SOUNDS_DIR
+from MyQtApp.config import SOUNDS_DIR, normalize_variant_name, parse_card_variants
 from MyQtApp.i18n import t, language_manager
+
+_SHADOWED_ALIAS_IDS: set[int] | None = None
+
+
+def _get_shadowed_alias_ids(session) -> set[int]:
+    """
+    Identifica en memoria IDs duplicados por convención de código (ej. sv08.5-040 vs sv8pt5-40 en EN)
+    para no mostrar cartas repetidas en Buscar, sin borrar filas de Cartas que referencien colecciones.
+    Usa consulta DBAPI cruda + motor nativo Rust (`pokebinder_core`) si está disponible.
+    """
+    global _SHADOWED_ALIAS_IDS
+    if _SHADOWED_ALIAS_IDS is not None:
+        return _SHADOWED_ALIAS_IDS
+
+    rows = None
+    try:
+        raw_conn = session.connection().connection
+        cur = raw_conn.cursor()
+        try:
+            cur.execute(
+                "SELECT id, id_api, idioma, rarity, image_url FROM Cartas "
+                "WHERE idioma IN ('en', 'es', 'fr', 'pt')"
+            )
+            rows = cur.fetchall()
+        finally:
+            cur.close()
+    except Exception:
+        rows = (
+            session.query(Cartas.id, Cartas.id_api, Cartas.idioma, Cartas.rarity, Cartas.image_url)
+            .filter(Cartas.idioma.in_(("en", "es", "fr", "pt")))
+            .all()
+        )
+
+    try:
+        import pokebinder_core
+
+        if hasattr(pokebinder_core, "compute_shadowed_alias_ids_fast"):
+            _SHADOWED_ALIAS_IDS = set(
+                pokebinder_core.compute_shadowed_alias_ids_fast(rows, TCGDEX_TO_PTCG_SET_MAP)
+            )
+            return _SHADOWED_ALIAS_IDS
+    except Exception:
+        pass
+
+    from collections import defaultdict
+    groups: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
+    for rid, cid, lang, rar, img in rows:
+        if not cid:
+            continue
+        canon = tcgdex_to_pokemontcg_id(cid).lower()
+        score = 0
+        if rar and rar not in ("Desconocida", "Desconocido"):
+            score += 4
+        if img:
+            score += 2
+        if cid.lower() == canon:
+            score += 1
+        groups[((lang or "en").lower(), canon)].append((score, rid))
+
+    shadowed: set[int] = set()
+    for entries in groups.values():
+        if len(entries) > 1:
+            entries.sort(key=lambda x: (-x[0], x[1]))
+            for _sc, dup_rid in entries[1:]:
+                shadowed.add(dup_rid)
+
+    _SHADOWED_ALIAS_IDS = shadowed
+    return _SHADOWED_ALIAS_IDS
+
+
+def _split_card_key(key: str, default_lang: str = "es") -> tuple[str, str, str]:
+    """Descompone 'id_api:idioma:variante' de forma retrocompatible."""
+    parts = str(key or "").split(":", 2)
+    if len(parts) == 3:
+        return parts[0], (parts[1] or default_lang), normalize_variant_name(parts[2])
+    if len(parts) == 2:
+        return parts[0], (parts[1] or default_lang), "Normal"
+    return parts[0], default_lang, "Normal"
 
 
 class GaleriaCartas(QWidget):
@@ -47,6 +129,10 @@ class GaleriaCartas(QWidget):
         self._last_cols_per_row = None
         self._view_mode = "grid"  # "grid" | "list"
         self._current_cards_map = {}
+        self._expanded_index: list[tuple[int, str]] = []
+        self._card_pool: CardWidgetPool[CardItemWidget] = CardWidgetPool(
+            max_pool_size=self.CARTAS_POR_PAGINA + 6
+        )
 
         self._resize_timer = QTimer(self)
         self._resize_timer.setSingleShot(True)
@@ -133,7 +219,8 @@ class GaleriaCartas(QWidget):
         self.combo_idioma.addItem("日本語 🇯🇵", "ja")
         self.combo_idioma.addItem("Français 🇫🇷", "fr")
         self.combo_idioma.addItem("Português 🇵🇹", "pt")
-        self.combo_idioma.addItem("繁體中文 🇨🇳", "zh")
+        self.combo_idioma.addItem("简体中文 🇨🇳", "zh-cn")
+        self.combo_idioma.addItem("繁體中文 🇹🇼", "zh")
         self.combo_idioma.currentIndexChanged.connect(self.reset_page_and_actualizar)
         row2.addWidget(self.combo_idioma, stretch=1)
 
@@ -164,10 +251,10 @@ class GaleriaCartas(QWidget):
 
         # Vista de Lista tipo Excel con columnas ajustables (Issue #58)
         self.list_table = QTableWidget()
-        self.list_table.setColumnCount(10)
+        self.list_table.setColumnCount(11)
         self.list_table.setHorizontalHeaderLabels([
             t("#Dex"), t("Nombre"), t("Tipo"), t("Generación"),
-            t("Rareza"), t("Edición"), t("Etapa"), t("Idioma"),
+            t("Rareza"), t("Variante"), t("Edición"), t("Etapa"), t("Idioma"),
             f"{t('Precio')} ({get_active_currency()})", t("Copias")
         ])
         self.list_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -179,14 +266,15 @@ class GaleriaCartas(QWidget):
         self.list_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.list_table.horizontalHeader().setStretchLastSection(True)
         self.list_table.setColumnWidth(0, 58)
-        self.list_table.setColumnWidth(1, 200)
-        self.list_table.setColumnWidth(2, 85)
-        self.list_table.setColumnWidth(3, 95)
-        self.list_table.setColumnWidth(4, 120)
-        self.list_table.setColumnWidth(5, 145)
-        self.list_table.setColumnWidth(6, 85)
-        self.list_table.setColumnWidth(7, 60)
-        self.list_table.setColumnWidth(8, 90)
+        self.list_table.setColumnWidth(1, 185)
+        self.list_table.setColumnWidth(2, 80)
+        self.list_table.setColumnWidth(3, 90)
+        self.list_table.setColumnWidth(4, 110)
+        self.list_table.setColumnWidth(5, 115)
+        self.list_table.setColumnWidth(6, 135)
+        self.list_table.setColumnWidth(7, 80)
+        self.list_table.setColumnWidth(8, 58)
+        self.list_table.setColumnWidth(9, 88)
         self.list_table.setStyleSheet("""
             QTableWidget {
                 background-color: #ffffff;
@@ -319,11 +407,12 @@ class GaleriaCartas(QWidget):
             q = self.session.query(Cartas)
         return q
 
-    def actualizar_total_cartas(self):
+    def _build_filtered_query(self):
         query = self._build_language_query()
 
-        if text := self.buscador.text().strip().lower():
-            query = query.filter(Cartas.nombre.ilike(f"%{text}%"))
+        text = self.buscador.text().strip().lower()
+        if text:
+            query = query.filter(build_card_name_search_filter(text, Cartas))
 
         for col, combo in self.filtros.items():
             if val := self._get_filter_value(combo):
@@ -340,17 +429,112 @@ class GaleriaCartas(QWidget):
         if getattr(self, "_active_generation", None):
             query = query.filter(Cartas.generacion.ilike(f"%{self._active_generation}%"))
 
-        self.total_cartas = query.count()
+        has_gen_filter = bool(getattr(self, "_active_generation", None))
+        has_type_filter = bool(getattr(self, "_active_type", None))
+        set_combo = self.filtros.get(Cartas.set_id)
+        has_set_filter = bool(set_combo and self._get_filter_value(set_combo))
+        num_int = cast(Cartas.number, Integer)
+        if has_gen_filter or has_type_filter:
+            query = query.order_by(
+                Cartas.pokedex_id.is_(None),
+                Cartas.pokedex_id.asc(),
+                Cartas.nombre.asc(),
+                Cartas.set_id.asc(),
+                num_int.asc(),
+                Cartas.number.asc(),
+                Cartas.id.asc(),
+            )
+        elif text or has_set_filter:
+            query = query.order_by(
+                Cartas.set_id.asc(),
+                num_int.asc(),
+                Cartas.number.asc(),
+                Cartas.id.asc(),
+            )
+        else:
+            query = query.order_by(Cartas.id.asc())
+        return query
 
-    def _compute_cols_per_row(self, card_w: int, tam: str) -> int:
-        fallback = {"Pequeño": 7, "Grande": 4}.get(tam, 5)
-        vw = self.scroll.viewport().width() if hasattr(self, "scroll") and self.scroll.viewport() else 0
-        if vw <= 100:
-            return fallback
-        margins = self.grid.contentsMargins()
+    def actualizar_total_cartas(self):
+        shadowed = _get_shadowed_alias_ids(self.session)
+        query = self._build_filtered_query()
+        stmt = query.with_entities(
+            Cartas.id,
+            Cartas.variantes_disponibles,
+            Cartas.rarity,
+            Cartas.especial_type,
+            Cartas.idioma,
+            Cartas.set_id,
+        ).statement
+
+        # Ejecutar SQL compilado directo en el cursor DBAPI (evita hidratar 150k+ objetos Row de SQLAlchemy)
+        meta_rows = None
+        try:
+            sa_conn = self.session.connection()
+            compiled = stmt.compile(
+                dialect=sa_conn.dialect,
+                compile_kwargs={"render_postcompile": True},
+            )
+            raw_cur = sa_conn.connection.cursor()
+            try:
+                raw_cur.execute(str(compiled), compiled.params)
+                meta_rows = raw_cur.fetchall()
+            finally:
+                raw_cur.close()
+        except Exception:
+            meta_rows = self.session.execute(stmt).all()
+
+        expanded_idx = None
+        try:
+            import pokebinder_core
+
+            if hasattr(pokebinder_core, "expand_variants_fast"):
+                expanded_idx = pokebinder_core.expand_variants_fast(meta_rows, shadowed)
+        except Exception:
+            expanded_idx = None
+
+        if expanded_idx is None:
+            expanded_idx = []
+            for rid, v_raw, rar, esp, clang, sid in meta_rows:
+                if rid in shadowed:
+                    continue
+                if v_raw and v_raw != "normal,reverse,holo":
+                    for tok in v_raw.split(","):
+                        t_clean = tok.strip()
+                        if t_clean:
+                            expanded_idx.append((rid, t_clean))
+                else:
+                    for v in parse_card_variants(v_raw, rarity=rar, especial_type=esp, idioma=clang, set_id=sid):
+                        expanded_idx.append((rid, v))
+
+        self._expanded_index = expanded_idx
+        self.total_cartas = len(expanded_idx)
+
+    def _fetch_expanded_page(self) -> list[tuple[Cartas, str]]:
+        """Obtiene exactamente CARTAS_POR_PAGINA pares (Carta, variante) desde el índice expandido en <2 ms."""
+        if not self._expanded_index and self.total_cartas > 0:
+            self.actualizar_total_cartas()
+        start = self.current_page * self.CARTAS_POR_PAGINA
+        end = start + self.CARTAS_POR_PAGINA
+        page_pairs = self._expanded_index[start:end]
+        if not page_pairs:
+            return []
+
+        needed_ids = list({rid for rid, _v in page_pairs})
+        cards_by_id = {
+            c.id: c
+            for c in self.session.query(Cartas).filter(Cartas.id.in_(needed_ids)).all()
+        }
+        return [(cards_by_id[rid], v) for rid, v in page_pairs if rid in cards_by_id]
+
+    def _compute_cols_per_row(self, card_w: int) -> int:
         h_spacing = self.grid.horizontalSpacing()
         if h_spacing < 0:
             h_spacing = 8
+        vw = self.scroll.viewport().width() if hasattr(self, "scroll") and self.scroll.viewport() else 0
+        if vw <= 100:
+            return max(1, 760 // (card_w + h_spacing))
+        margins = self.grid.contentsMargins()
         usable_w = max(0, vw - margins.left() - margins.right() - 20)
         return max(1, (usable_w + h_spacing) // (card_w + h_spacing))
 
@@ -363,9 +547,7 @@ class GaleriaCartas(QWidget):
         if self._view_mode != "grid":
             return
         w, _h = self._current_card_size
-        from MyQtApp.config import load_settings
-        tam = load_settings().get("tamano_cartas", "Normal")
-        new_cols = self._compute_cols_per_row(w, tam)
+        new_cols = self._compute_cols_per_row(w)
         if new_cols != getattr(self, "_last_cols_per_row", None):
             self.actualizar_galeria()
 
@@ -375,139 +557,138 @@ class GaleriaCartas(QWidget):
         self.scroll.viewport().update()
 
     def actualizar_galeria(self):
-        # Limpiar sincrónicamente la estructura de la cuadrícula
-        while self.grid.count():
-            item = self.grid.takeAt(0)
-            if item and item.widget():
-                item.widget().deleteLater()
+        self.container.setUpdatesEnabled(False)
+        try:
+            # Reciclar widgets de la cuadrícula sin destruir ni recrear ~300 sub-widgets Qt
+            self._card_pool.begin_batch(self.grid)
 
-        self.labels_por_id.clear()
-        self.card_widgets_por_key.clear()
+            self.labels_por_id.clear()
+            self.card_widgets_por_key.clear()
 
-        # Obtener dimensiones de carta desde ajustes
-        from MyQtApp.config import load_settings
-        settings = load_settings()
-        tam = settings.get("tamano_cartas", "Normal")
-        if tam == "Pequeño":
-            size = (90, 127)
-        elif tam == "Grande":
-            size = (150, 212)
-        else:  # Normal
-            size = (120, 170)
-        cols_per_row = self._compute_cols_per_row(size[0], tam)
-        self._last_cols_per_row = cols_per_row
-        self._current_card_size = size
-        if hasattr(self, "energy_bar"):
-            self.energy_bar.set_active_zoom(tam)
+            # Obtener dimensiones de carta según zoom flexible guardado
+            from MyQtApp.config import load_settings, get_card_zoom_pct, zoom_pct_to_card_size
+            settings = load_settings()
+            zoom_pct = get_card_zoom_pct(settings)
+            size = zoom_pct_to_card_size(zoom_pct)
+            cols_per_row = self._compute_cols_per_row(size[0])
+            self._last_cols_per_row = cols_per_row
+            self._current_card_size = size
+            self._current_zoom_pct = zoom_pct
+            if hasattr(self, "energy_bar"):
+                self.energy_bar.set_active_zoom(zoom_pct)
 
-        query = self._build_language_query()
+            expanded_items = self._fetch_expanded_page()
 
-        if text := self.buscador.text().strip().lower():
-            query = query.filter(Cartas.nombre.ilike(f"%{text}%"))
+            self._current_cards_map.clear()
+            for c, var in expanded_items:
+                c_lang = c.idioma or language_manager.current_language
+                self._current_cards_map[f"{c.id_api}:{c_lang}:{var}"] = (c, var)
 
-        for col, combo in self.filtros.items():
-            if val := self._get_filter_value(combo):
-                if col is Cartas.tag:
-                    query = apply_tag_filter(query, col, val)
-                elif col is Cartas.set_id:
-                    query = apply_expansion_filter(query, val)
+            if self._view_mode == "list":
+                self._card_pool.end_batch()
+                self._populate_list_table(expanded_items)
+                total_paginas = max(1, (self.total_cartas + self.CARTAS_POR_PAGINA - 1) // self.CARTAS_POR_PAGINA)
+                self.lbl_pagina.setText(f"{t('Página')} {self.current_page+1} {t('de')} {total_paginas}")
+                self.btn_anterior.setEnabled(self.current_page > 0)
+                self.btn_siguiente.setEnabled(self.current_page < total_paginas - 1)
+                return
+
+            row, col = 0, 0
+            for carta, variante in expanded_items:
+                card_lang = carta.idioma or language_manager.current_language
+                card_key = f"{carta.id_api}:{card_lang}:{variante}"
+                nombre_archivo = carta.nombre.lower().replace(' ', '_')
+                needs_download = not has_exact_lang_image(carta.id_api, carta.nombre, card_lang, variante=variante)
+
+                # 1. Intentar cargar versión .webp exacta en el idioma y variante de la carta
+                pix = get_webp_pixmap(
+                    carta.id_api, carta.nombre, card_lang, size=size, allow_lang_fallback=False, variante=variante
+                )
+
+                # 2. Si no existe en ese idioma exacto, buscar fallback local y encolar descarga .webp
+                if not pix:
+                    needs_download = True
+                    pix = get_webp_pixmap(
+                        carta.id_api, carta.nombre, card_lang, size=size, allow_lang_fallback=True, variante=variante
+                    )
+                if not pix:
+                    pix = get_pixmap_from_zip(nombre_archivo, size=size, id_api=carta.id_api)
+                if not pix:
+                    ruta_alt = os.path.join(self.path_imagenes, f"{nombre_archivo}_{carta.id_api}.webp")
+                    if os.path.exists(ruta_alt):
+                        pix = QPixmap(ruta_alt).scaled(size[0], size[1], Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+
+                # 3. Nunca ocultar la carta: mostrar placeholder limpio mientras se descarga el .webp
+                if not pix or pix.isNull():
+                    pix = get_card_placeholder_pixmap(size, carta.nombre)
+                    needs_download = True
+
+                def _make_card_widget(
+                    _c=carta, _p=pix, _s=size, _v=variante, _k=card_key
+                ):
+                    w = CardItemWidget(
+                        _c,
+                        _p,
+                        _s,
+                        variante=_v,
+                        card_key=_k,
+                        interactive_variant=False,
+                        parent=self.container,
+                    )
+                    w.image_label.clicked.connect(self.seleccionar_carta)
+                    w.copy_qty_changed.connect(self._on_card_copy_qty_changed)
+                    return w
+
+                card_widget, reused = self._card_pool.acquire(_make_card_widget)
+                if reused:
+                    card_widget.rebind(
+                        carta,
+                        pix,
+                        size,
+                        variante=variante,
+                        owned_qty=None,
+                        card_key=card_key,
+                        interactive_variant=False,
+                    )
                 else:
-                    query = query.filter(col == val)
+                    card_widget.image_label.card_key = card_key
 
-        if getattr(self, "_active_type", None):
-            query = query.filter(Cartas.type == self._active_type)
+                if card_key in self.cartas_seleccionadas:
+                    card_widget.image_label.setStyleSheet("border: 2.5px solid #00cccc; border-radius: 6px; background-color: rgba(0, 255, 200, 0.25);")
+                    qty = self.cantidades_seleccionadas.setdefault(card_key, 1)
+                    card_widget.set_selection_stepper(True, qty)
+                else:
+                    card_widget.image_label.setStyleSheet("border: none; background-color: transparent;")
+                    card_widget.set_selection_stepper(False, 1)
 
-        if getattr(self, "_active_generation", None):
-            query = query.filter(Cartas.generacion.ilike(f"%{self._active_generation}%"))
+                self.labels_por_id.setdefault(card_key, []).append(card_widget.image_label)
+                self.card_widgets_por_key.setdefault(card_key, []).append(card_widget)
+                card_widget.show()
+                self.grid.addWidget(card_widget, row, col)
 
-        # Issue #55: Ordenar por número de Pokédex cuando hay filtro de Generación o Energía/Tipo
-        has_gen_filter = bool(getattr(self, "_active_generation", None))
-        has_type_filter = bool(getattr(self, "_active_type", None))
-        if has_gen_filter or has_type_filter:
-            query = query.order_by(
-                Cartas.pokedex_id.is_(None),
-                Cartas.pokedex_id.asc(),
-                Cartas.nombre.asc(),
-            )
+                if needs_download:
+                    self.image_loader.request_image(
+                        card_key,
+                        carta.id_api,
+                        carta.nombre,
+                        idioma=card_lang,
+                        set_id=getattr(carta, "set_id", None),
+                        number=getattr(carta, "number", None),
+                        variante=variante,
+                    )
 
-        cartas = query.limit(self.CARTAS_POR_PAGINA)\
-                      .offset(self.current_page * self.CARTAS_POR_PAGINA)\
-                      .all()
+                col += 1
+                if col == cols_per_row:
+                    row, col = row + 1, 0
 
-        self._current_cards_map.clear()
-        for c in cartas:
-            c_lang = c.idioma or language_manager.current_language
-            self._current_cards_map[f"{c.id_api}:{c_lang}"] = c
+            self._card_pool.end_batch()
 
-        if self._view_mode == "list":
-            self._populate_list_table(cartas)
             total_paginas = max(1, (self.total_cartas + self.CARTAS_POR_PAGINA - 1) // self.CARTAS_POR_PAGINA)
             self.lbl_pagina.setText(f"{t('Página')} {self.current_page+1} {t('de')} {total_paginas}")
             self.btn_anterior.setEnabled(self.current_page > 0)
             self.btn_siguiente.setEnabled(self.current_page < total_paginas - 1)
-            return
-
-        row, col = 0, 0
-        for carta in cartas:
-            card_lang = carta.idioma or language_manager.current_language
-            card_key = f"{carta.id_api}:{card_lang}"
-            nombre_archivo = carta.nombre.lower().replace(' ', '_')
-            needs_download = False
-
-            # 1. Intentar cargar versión .webp exacta en el idioma de la carta
-            pix = get_webp_pixmap(carta.id_api, carta.nombre, card_lang, size=size, allow_lang_fallback=False)
-
-            # 2. Si no existe en ese idioma exacto, buscar fallback local y encolar descarga .webp en su idioma
-            if not pix:
-                needs_download = True
-                pix = get_webp_pixmap(carta.id_api, carta.nombre, card_lang, size=size, allow_lang_fallback=True)
-            if not pix:
-                pix = get_pixmap_from_zip(nombre_archivo, size=size, id_api=carta.id_api)
-            if not pix:
-                ruta_alt = os.path.join(self.path_imagenes, f"{nombre_archivo}_{carta.id_api}.webp")
-                if os.path.exists(ruta_alt):
-                    pix = QPixmap(ruta_alt).scaled(size[0], size[1], Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-
-            # 3. Nunca ocultar la carta: mostrar placeholder limpio mientras se descarga el .webp
-            if not pix or pix.isNull():
-                pix = get_card_placeholder_pixmap(size, carta.nombre)
-                needs_download = True
-
-            card_widget = CardItemWidget(carta, pix, size)
-            card_widget.image_label.card_key = card_key
-            card_widget.image_label.clicked.connect(self.seleccionar_carta)
-            card_widget.copy_qty_changed.connect(self._on_card_copy_qty_changed)
-
-            if card_key in self.cartas_seleccionadas:
-                card_widget.image_label.setStyleSheet("border: 2.5px solid #00cccc; border-radius: 6px; background-color: rgba(0, 255, 200, 0.25);")
-                qty = self.cantidades_seleccionadas.setdefault(card_key, 1)
-                card_widget.set_selection_stepper(True, qty)
-            else:
-                card_widget.image_label.setStyleSheet("border: none; background-color: transparent;")
-                card_widget.set_selection_stepper(False, 1)
-
-            self.labels_por_id.setdefault(card_key, []).append(card_widget.image_label)
-            self.card_widgets_por_key.setdefault(card_key, []).append(card_widget)
-            self.grid.addWidget(card_widget, row, col)
-
-            if needs_download:
-                self.image_loader.request_image(
-                    card_key,
-                    carta.id_api,
-                    carta.nombre,
-                    idioma=card_lang,
-                    set_id=getattr(carta, "set_id", None),
-                    number=getattr(carta, "number", None),
-                )
-
-            col += 1
-            if col == cols_per_row:
-                row, col = row + 1, 0
-
-        total_paginas = max(1, (self.total_cartas + self.CARTAS_POR_PAGINA - 1) // self.CARTAS_POR_PAGINA)
-        self.lbl_pagina.setText(f"{t('Página')} {self.current_page+1} {t('de')} {total_paginas}")
-        self.btn_anterior.setEnabled(self.current_page > 0)
-        self.btn_siguiente.setEnabled(self.current_page < total_paginas - 1)
+        finally:
+            self.container.setUpdatesEnabled(True)
 
     def _on_energy_pill_selected(self, type_val):
         """Aplica el filtro rápido por Tipo de Energía (Issue #65)."""
@@ -529,15 +710,15 @@ class GaleriaCartas(QWidget):
         self.list_table.setVisible(is_list)
         self.actualizar_galeria()
 
-    def _populate_list_table(self, cartas):
+    def _populate_list_table(self, expanded_items):
         self.list_table.blockSignals(True)
         self.list_table.setHorizontalHeaderItem(
-            8, QTableWidgetItem(f"{t('Precio')} ({get_active_currency()})")
+            9, QTableWidgetItem(f"{t('Precio')} ({get_active_currency()})")
         )
-        self.list_table.setRowCount(len(cartas))
-        for r_idx, carta in enumerate(cartas):
+        self.list_table.setRowCount(len(expanded_items))
+        for r_idx, (carta, variante) in enumerate(expanded_items):
             card_lang = carta.idioma or language_manager.current_language
-            card_key = f"{carta.id_api}:{card_lang}"
+            card_key = f"{carta.id_api}:{card_lang}:{variante}"
             dex_txt = f"#{carta.pokedex_id:04d}" if getattr(carta, "pokedex_id", None) else "-"
             price_val = format_price(float(carta.price), "USD", include_code=False) if carta.price else "-"
             vals = [
@@ -546,6 +727,7 @@ class GaleriaCartas(QWidget):
                 carta.type or "-",
                 getattr(carta, "generacion", None) or "-",
                 carta.rarity or "-",
+                variante,
                 carta.edition or carta.set_name or "-",
                 carta.stage or "-",
                 (card_lang or "").upper(),
@@ -555,7 +737,7 @@ class GaleriaCartas(QWidget):
                 item = QTableWidgetItem(txt)
                 if c_idx == 0:
                     item.setData(Qt.ItemDataRole.UserRole, card_key)
-                if c_idx in (0, 7, 8):
+                if c_idx in (0, 8, 9):
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.list_table.setItem(r_idx, c_idx, item)
 
@@ -566,7 +748,7 @@ class GaleriaCartas(QWidget):
             spin.setEnabled(is_sel)
             spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
             spin.valueChanged.connect(lambda val, ck=card_key: self._on_card_copy_qty_changed(ck, val))
-            self.list_table.setCellWidget(r_idx, 9, spin)
+            self.list_table.setCellWidget(r_idx, 10, spin)
 
             if is_sel:
                 self.list_table.selectRow(r_idx)
@@ -592,7 +774,7 @@ class GaleriaCartas(QWidget):
             self.cantidades_seleccionadas.setdefault(k, 1)
         for r in range(self.list_table.rowCount()):
             it = self.list_table.item(r, 0)
-            spin = self.list_table.cellWidget(r, 9)
+            spin = self.list_table.cellWidget(r, 10)
             if it and spin is not None:
                 ck = it.data(Qt.ItemDataRole.UserRole)
                 active = ck in self.cartas_seleccionadas
@@ -609,12 +791,15 @@ class GaleriaCartas(QWidget):
         if not item:
             return
         card_key = item.data(Qt.ItemDataRole.UserRole)
-        carta = self._current_cards_map.get(card_key)
+        entry = self._current_cards_map.get(card_key)
         win = self.window()
-        if not carta or not win:
+        if not entry or not win:
             return
+        carta, variante = entry if isinstance(entry, tuple) else (entry, "Normal")
         c_lang = carta.idioma or language_manager.current_language
-        pix = get_webp_pixmap(carta.id_api, carta.nombre, c_lang, size=(360, 500), allow_lang_fallback=True)
+        pix = get_webp_pixmap(
+            carta.id_api, carta.nombre, c_lang, size=(360, 500), allow_lang_fallback=True, variante=variante
+        )
         if not pix or pix.isNull():
             pix = get_card_placeholder_pixmap((360, 500), carta.nombre)
         vp = self.list_table.viewport()
@@ -635,16 +820,17 @@ class GaleriaCartas(QWidget):
             idioma=c_lang,
             rarity=getattr(carta, "rarity", None),
             especial_type=getattr(carta, "especial_type", None),
+            variante=variante,
             tag=getattr(carta, "tag", None),
             stage=getattr(carta, "stage", None),
             trainer=getattr(carta, "trainer", None),
         )
 
-    def _on_zoom_changed(self, size_key: str):
-        """Aplica inmediatamente la escala seleccionada (Pequeño / Normal / Grande)."""
-        from MyQtApp.config import load_settings, save_settings
+    def _on_zoom_changed(self, zoom_pct: int):
+        """Aplica inmediatamente la escala flexible seleccionada (- / +) y la guarda."""
+        from MyQtApp.config import load_settings, save_settings, clamp_card_zoom_pct
         settings = load_settings()
-        settings["tamano_cartas"] = size_key
+        settings["vista_zoom_pct"] = clamp_card_zoom_pct(zoom_pct)
         save_settings(settings)
         self.actualizar_galeria()
 
@@ -718,7 +904,7 @@ class GaleriaCartas(QWidget):
             self.combo_idioma.setItemText(0, f"{t('Idioma')}: {t('Todos')}")
         if hasattr(self, "list_table"):
             self.list_table.setHorizontalHeaderItem(
-                8, QTableWidgetItem(f"{t('Precio')} ({get_active_currency()})")
+                9, QTableWidgetItem(f"{t('Precio')} ({get_active_currency()})")
             )
 
     def pagina_anterior(self):
@@ -806,7 +992,7 @@ class GaleriaCartas(QWidget):
                 self.list_table.selectAll()
             for r in range(self.list_table.rowCount()):
                 it = self.list_table.item(r, 0)
-                spin = self.list_table.cellWidget(r, 9)
+                spin = self.list_table.cellWidget(r, 10)
                 if it and spin is not None:
                     ck = it.data(Qt.ItemDataRole.UserRole)
                     active = ck in self.cartas_seleccionadas
@@ -847,10 +1033,7 @@ class GaleriaCartas(QWidget):
 
         resultado = []
         for key in self.cartas_seleccionadas:
-            if ":" in key:
-                id_api, lang = key.split(":", 1)
-            else:
-                id_api, lang = key, language_manager.current_language
+            id_api, lang, variante = _split_card_key(key, language_manager.current_language)
 
             c = self.session.query(Cartas.id_api, Cartas.nombre, Cartas.idioma)\
                 .filter(Cartas.id_api == id_api, Cartas.idioma == lang).first()
@@ -860,7 +1043,13 @@ class GaleriaCartas(QWidget):
 
             if c:
                 qty = max(1, int(self.cantidades_seleccionadas.get(key, 1) or 1))
-                resultado.append({"id_api": c[0], "nombre": c[1], "idioma": c[2], "cantidad": qty})
+                resultado.append({
+                    "id_api": c[0],
+                    "nombre": c[1],
+                    "idioma": c[2],
+                    "variante": variante,
+                    "cantidad": qty,
+                })
 
         return resultado
 
@@ -871,7 +1060,7 @@ class GaleriaCartas(QWidget):
             self.list_table.blockSignals(True)
             self.list_table.clearSelection()
             for r in range(self.list_table.rowCount()):
-                spin = self.list_table.cellWidget(r, 9)
+                spin = self.list_table.cellWidget(r, 10)
                 if spin is not None:
                     spin.blockSignals(True)
                     spin.setEnabled(False)
@@ -889,8 +1078,14 @@ class GaleriaCartas(QWidget):
     def iniciar_sincronizacion_precios(self):
         from MyQtApp.app.price_updater import PriceUpdaterThread
 
-        # Obtener IDs de las cartas actualmente desplegadas en la galería
-        id_list = list(self.labels_por_id.keys())
+        # Obtener pares únicos (id_api, idioma) de las cartas actualmente desplegadas
+        seen_pairs = set()
+        id_list = []
+        for k in self.labels_por_id.keys():
+            cid, clang, _v = _split_card_key(k, language_manager.current_language)
+            if cid and (cid, clang) not in seen_pairs:
+                seen_pairs.add((cid, clang))
+                id_list.append((cid, clang))
         if not id_list:
             return
 

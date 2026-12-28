@@ -29,7 +29,7 @@ EXPANSION_SERIES = [
             {"key": "me_po", "name": "Mega Evolution—Perfect Order", "set_ids": ("me3", "me03", "M3"), "set_names": ("Perfect Order", "Mega Evolution—Perfect Order")},
             {"key": "me_cr", "name": "Mega Evolution—Chaos Rising", "set_ids": ("me4", "me04", "M4"), "set_names": ("Chaos Rising", "Mega Evolution—Chaos Rising")},
             {"key": "me_pb", "name": "Mega Evolution—Pitch Black", "set_ids": ("me5", "me05", "M5"), "set_names": ("Pitch Black", "Mega Evolution—Pitch Black")},
-            {"key": "me_30th", "name": "30th Celebration (Especial)", "set_ids": ("me30", "me05.5", "me5pt5"), "set_names": ("30th Celebration",)},
+            {"key": "me_30th", "name": "30th Celebration (Especial)", "set_ids": ("30th", "me55", "me55c", "me30", "me05.5", "me5pt5", "M6a"), "set_names": ("30th Celebration", "30th Celebration: Classic Collection", "Celebración 30.º Aniversario")},
             {"key": "me_dr", "name": "Mega Evolution—Delta Reign", "set_ids": ("me6", "me06", "M6"), "set_names": ("Delta Reign", "Mega Evolution—Delta Reign")},
         ],
     ),
@@ -213,6 +213,19 @@ EXPANSION_SERIES = [
             {"key": "ecard1", "name": "Expedition Base Set", "set_ids": ("ecard1", "E1"), "set_names": ("Expedition Base Set",)},
             {"key": "ecard2", "name": "Aquapolis", "set_ids": ("ecard2", "E2", "E3"), "set_names": ("Aquapolis",)},
             {"key": "ecard3", "name": "Skyridge", "set_ids": ("ecard3", "E4", "E5"), "set_names": ("Skyridge",)},
+        ],
+    ),
+    (
+        "12. Exclusivos Chino Simplificado — Gem Packs (2025 – 2026)",
+        "12. Simplified Chinese Exclusives — Gem Packs (2025 – 2026)",
+        [
+            {"key": "cbb1c", "name": "Gem Pack Vol. 1 (宝石包 VOL.1)", "set_ids": ("CBB1C",), "set_names": ("宝石包 VOL.1",)},
+            {"key": "cbb2c", "name": "Gem Pack Vol. 2 (宝石包 VOL.2 — Eevee/Sylveon)", "set_ids": ("CBB2C",), "set_names": ("宝石包 VOL.2",)},
+            {"key": "cbb3c", "name": "Gem Pack Vol. 3 (宝石包 VOL.3)", "set_ids": ("CBB3C",), "set_names": ("宝石包 VOL.3",)},
+            {"key": "cbb4c", "name": "Gem Pack Vol. 4 (宝石包 VOL.4)", "set_ids": ("CBB4C",), "set_names": ("宝石包 VOL.4",)},
+            {"key": "cbb5c", "name": "Gem Pack Vol. 5 (宝石包 VOL.5)", "set_ids": ("CBB5C",), "set_names": ("宝石包 VOL.5",)},
+            {"key": "cbb6c", "name": "Gem Pack Vol. 6 (宝石包 VOL.6)", "set_ids": ("CBB6C",), "set_names": ("宝石包 VOL.6",)},
+            {"key": "cbb7c", "name": "Gem Pack Vol. 7 (宝石包 VOL.7)", "set_ids": ("CBB7C",), "set_names": ("宝石包 VOL.7",)},
         ],
     ),
 ]

@@ -1,57 +1,71 @@
 """Vista principal y gestión de carpetas del Binder."""
 
 import copy
-import json
 import os
-import shutil
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QScrollArea,
     QGridLayout, QFrame, QPushButton, QApplication, QSizePolicy,
     QStackedWidget, QGraphicsOpacityEffect, QLineEdit, QComboBox,
-    QDialog, QMessageBox, QColorDialog, QMenu, QFileDialog, QTabWidget,
+    QDialog, QMessageBox,
 )
 from PyQt6.QtCore import (
-    Qt, QEvent, QMimeData, QPoint, QPointF, QSize, QEasingCurve,
-    QPropertyAnimation, QRect, QRectF, QTimer, pyqtSignal,
+    Qt, QEvent, QPoint, QEasingCurve,
+    QPropertyAnimation, QRectF, QTimer, pyqtSignal,
 )
 from PyQt6.QtGui import (
-    QDrag, QPixmap, QCursor, QAction, QPainter, QPainterPath,
-    QLinearGradient, QColor, QPen, QFont, QShortcut, QKeySequence,
+    QShortcut, QKeySequence,
 )
 from sqlalchemy import func
 
-from MyQtApp.config import ASSETS_DIR, IMAGES_DIR, BINDER_DATA_FILE
+from MyQtApp.config import IMAGES_DIR, BINDER_DATA_FILE
 from MyQtApp.session import SessionLocal
 from MyQtApp.models import Cartas, UsuarioCarta
 from MyQtApp.app.getImgs import get_pixmap_from_zip, get_webp_pixmap, get_card_placeholder_pixmap
-from MyQtApp.app.price_updater import (
-    obtener_precios_multiples_cartas_bd,
-    PriceUpdaterThread,
-    PRICE_SOURCE_ORDER,
-    format_price,
-    get_active_currency,
-)
+from MyQtApp.app.price_updater import PriceUpdaterThread
 from MyQtApp.i18n import t, language_manager
-from MyQtApp.ui.CardWidget import CardZoomOverlay, VariantBadgeButton, LanguageBadgeLabel, InfoIconLabel
 from MyQtApp.ui.BinderCoverWidget import (
-    BinderCoverWidget, BINDER_DESIGNS, resolve_design_key,
-    BINDER_COVERS_DIR, get_design_default_interior_color,
+    BinderCoverWidget, resolve_design_key, get_design_default_interior_color,
 )
-from MyQtApp.ui.AdvancedCoverStudio import (
-    AdvancedCoverStudioDialog, Interactive3DViewerDialog, normalize_advanced_design,
-    render_inside_cover_surface,
-)
+from MyQtApp.ui.AdvancedCoverStudio import AdvancedCoverStudioDialog
 from MyQtApp.ui.BinderBookAnimations import (
     BinderSpreadFrame,
     PageFlipAnimationOverlay,
     BinderOpenAnimationOverlay,
-    CardSlideInOverlay,
     BinderPageMinimap,
     render_transparent_cover_pixmap,
 )
 from MyQtApp.ui.pixmap_cache import get_cached_pixmap
 from MyQtApp.ui.toast import show_toast
-from MyQtApp.ui.binder.constants import BINDER_MODES, BINDER_MODE_ORDER
+from MyQtApp.services.binder_store import (
+    count_cards_by_page,
+    count_used_cards_across_folders,
+    extract_folder_card_entries,
+    extract_sleeve_color,
+    load_binder_file,
+    parse_card_entry,
+    reflow_folder_cards_for_mode,
+    save_binder_file,
+    swap_folder_pages,
+)
+from MyQtApp.ui.binder.constants import (
+    BINDER_MODES,
+    BINDER_MODE_ORDER,
+    compute_responsive_binder_metrics,
+)
+from MyQtApp.ui.binder.dialogs import (
+    open_binder_editor_dialog,
+    open_manage_folders_dialog,
+)
+from MyQtApp.ui.binder.folders_shelf import (
+    create_folder_card_widget,
+    open_binder_3d_viewer,
+    open_folder_context_menu,
+)
+from MyQtApp.ui.binder.pricing_bar import (
+    calculate_folder_prices,
+    format_source_total,
+    render_binder_price_pills,
+)
 from MyQtApp.ui.binder.widgets import (
     DraggableCardLabel,
     BinderSlot,
@@ -83,6 +97,10 @@ class BinderView(QWidget):
         self._folders_grid_cols: int | None = None
         self._suppress_folders_resize_render = False
         self._in_folders_resize_render = False
+        self._last_spread_metrics: dict | None = None
+        self._spread_resize_timer = QTimer(self)
+        self._spread_resize_timer.setSingleShot(True)
+        self._spread_resize_timer.timeout.connect(self._apply_responsive_spread_size)
         
         self.load_binder_data()
         
@@ -196,6 +214,8 @@ class BinderView(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._reflow_folders_grid_if_needed()
+        if self.is_inside_binder():
+            self._spread_resize_timer.start(15)
 
     def eventFilter(self, obj, event):
         if (
@@ -205,6 +225,19 @@ class BinderView(QWidget):
             and event.type() == QEvent.Type.Resize
         ):
             self._reflow_folders_grid_if_needed()
+        elif (
+            hasattr(self, "spread_stack")
+            and self.spread_stack is not None
+            and obj is self.spread_stack
+            and event.type() == QEvent.Type.Resize
+        ):
+            if (
+                self.is_inside_binder()
+                and self._active_flip_overlay is None
+                and self._active_open_overlay is None
+                and self._drag_turn_state is None
+            ):
+                self._spread_resize_timer.start(20)
         return super().eventFilter(obj, event)
 
     def _reflow_folders_grid_if_needed(self):
@@ -230,7 +263,8 @@ class BinderView(QWidget):
     def setup_binder_pages_view(self):
         """Configura la vista interna del binder seleccionado."""
         right_layout = QVBoxLayout(self.binder_pages_widget)
-        right_layout.setContentsMargins(20, 15, 20, 10)
+        right_layout.setContentsMargins(16, 10, 16, 8)
+        right_layout.setSpacing(6)
         
         # Header layout for Title, Folder Selector and Back Button
         header_layout = QHBoxLayout()
@@ -344,6 +378,9 @@ class BinderView(QWidget):
 
         # Spread Stack Container (Stacked Widget to allow transition animations)
         self.spread_stack = QStackedWidget()
+        self.spread_stack.setMinimumSize(320, 260)
+        self.spread_stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.spread_stack.installEventFilter(self)
         right_layout.addWidget(self.spread_stack, 1) # Expand
 
         # References to current visible pages
@@ -613,36 +650,12 @@ class BinderView(QWidget):
             return False
 
         cards_dict = self._get_current_cards_dict(self.current_mode)
-        prefix_a = f"{page_a}_"
-        prefix_b = f"{page_b}_"
-
-        entries_a: dict[str, object] = {}
-        entries_b: dict[str, object] = {}
-        keys_to_delete = []
-
-        for key, val in cards_dict.items():
-            if key.startswith(prefix_a):
-                slot_part = key[len(prefix_a):]
-                entries_a[slot_part] = copy.deepcopy(val) if isinstance(val, dict) else val
-                keys_to_delete.append(key)
-            elif key.startswith(prefix_b):
-                slot_part = key[len(prefix_b):]
-                entries_b[slot_part] = copy.deepcopy(val) if isinstance(val, dict) else val
-                keys_to_delete.append(key)
-
-        if not entries_a and not entries_b:
+        changed, had_a, had_b = swap_folder_pages(cards_dict, page_a, page_b)
+        if not changed:
             self._selected_move_page = None
             self._apply_move_mode_to_visible_pages()
             self.refresh_page_minimap()
             return False
-
-        for k in keys_to_delete:
-            cards_dict.pop(k, None)
-
-        for slot_part, val in entries_a.items():
-            cards_dict[f"{page_b}_{slot_part}"] = val
-        for slot_part, val in entries_b.items():
-            cards_dict[f"{page_a}_{slot_part}"] = val
 
         self._selected_move_page = None
         self.save_binder_data()
@@ -651,7 +664,7 @@ class BinderView(QWidget):
         self.actualizar_resumen_precios_binder()
         self.refresh_page_minimap()
 
-        if entries_a and entries_b:
+        if had_a and had_b:
             show_toast(f"{t('Hoja')} {page_a + 1} ↔ {t('Hoja')} {page_b + 1} intercambiadas", "info")
         else:
             show_toast(f"{t('Hoja')} {page_a + 1} movida a {t('Hoja')} {page_b + 1}", "info")
@@ -882,6 +895,11 @@ class BinderView(QWidget):
         self.main_stack.setCurrentWidget(self.binder_pages_widget)
         self.binder_pages_widget.setFocus()
 
+        # Recalcular con la geometría real de spread_stack ya visible antes de animar
+        if self.binder_pages_widget.layout():
+            self.binder_pages_widget.layout().activate()
+        self._apply_responsive_spread_size(force=True)
+
         if animaciones_activas:
             current_spread = self.spread_stack.currentWidget()
             if current_spread:
@@ -976,169 +994,30 @@ class BinderView(QWidget):
 
     def _extract_folder_card_entries(self, folder_data: dict) -> list[tuple[str, str]]:
         """Retorna lista de (id_api, idioma) de todas las cartas colocadas en el modo activo de la carpeta."""
-        if not isinstance(folder_data, dict):
-            return []
-        mode = folder_data.get("mode", "3x3")
-        cards_dict = folder_data.get("cards", {}).get(mode, {})
-        entries = []
-        for slot_val in cards_dict.values():
-            if isinstance(slot_val, dict):
-                cid = slot_val.get("id_api")
-                lang = slot_val.get("idioma", "en")
-                if cid:
-                    entries.append((cid, lang))
-            elif isinstance(slot_val, str) and slot_val:
-                if ":" in slot_val:
-                    cid, lang = slot_val.split(":", 1)
-                    entries.append((cid, lang))
-                else:
-                    entries.append((slot_val, "en"))
-        return entries
+        return extract_folder_card_entries(folder_data)
 
     def calcular_precios_carpeta(self, folder_data: dict) -> dict:
         """
         Calcula el valor acumulativo total de una carpeta/binder sumando el valor
         de cada carta dentro de ella, separado por cada fuente API disponible.
         """
-        entries = self._extract_folder_card_entries(folder_data)
-        card_ids = [cid for cid, _ in entries]
-        if not card_ids:
-            return {
-                "total_cards": 0,
-                "sources": {},
-                "base_total_usd": 0.0,
-                "base_priced_count": 0,
-                "entries": [],
-            }
-
-        multi_prices, base_prices = obtener_precios_multiples_cartas_bd(card_ids)
-
-        totals_by_source = {}
-        base_total_usd = 0.0
-        base_priced_count = 0
-
-        for cid in card_ids:
-            bp = base_prices.get(cid, 0.0)
-            if bp > 0:
-                base_total_usd += bp
-                base_priced_count += 1
-
-            c_sources = multi_prices.get(cid, {})
-            for src, info in c_sources.items():
-                usd = float(info.get("precio_usd") or 0.0)
-                orig = float(info.get("precio_original") or 0.0)
-                if usd <= 0 and orig <= 0:
-                    continue
-                bucket = totals_by_source.setdefault(
-                    src,
-                    {"usd": 0.0, "orig": 0.0, "moneda": info.get("moneda", "USD"), "priced_count": 0},
-                )
-                bucket["usd"] += usd
-                bucket["orig"] += orig
-                bucket["priced_count"] += 1
-
-        for bucket in totals_by_source.values():
-            bucket["usd"] = round(bucket["usd"], 2)
-            bucket["orig"] = round(bucket["orig"], 2)
-
-        return {
-            "total_cards": len(card_ids),
-            "sources": totals_by_source,
-            "base_total_usd": round(base_total_usd, 2),
-            "base_priced_count": base_priced_count,
-            "entries": entries,
-        }
+        return calculate_folder_prices(folder_data)
 
     @staticmethod
     def _format_source_total(info: dict, active_curr: str) -> str:
         """Formatea el valor acumulado de una fuente de precios en la moneda activa."""
-        moneda = str(info.get("moneda") or "USD").upper()
-        orig = float(info.get("orig") or 0.0)
-        usd = float(info.get("usd") or 0.0)
-        if moneda == active_curr and orig > 0:
-            return format_price(orig, moneda, target_currency=active_curr, include_code=True)
-        return format_price(usd, "USD", target_currency=active_curr, include_code=True)
+        return format_source_total(info, active_curr)
 
     def actualizar_resumen_precios_binder(self):
         """Refresca la barra de valor acumulativo por API de la carpeta actualmente abierta."""
         if not hasattr(self, "binder_prices_pills_layout"):
             return
-
-        while self.binder_prices_pills_layout.count():
-            item = self.binder_prices_pills_layout.takeAt(0)
-            if item and item.widget():
-                item.widget().deleteLater()
-
         folders = self.get_user_folders()
         folder = folders.get(self.current_folder_id)
         if not folder:
             return
-
         res = self.calcular_precios_carpeta(folder)
-        total_cards = res["total_cards"]
-        sources = res["sources"]
-        active_curr = get_active_currency()
-
-        self.lbl_binder_price_title.setText(f"{t('Valor del Binder')} ({total_cards} cartas):")
-
-        if total_cards == 0:
-            lbl = QLabel(format_price(0.0, "USD", target_currency=active_curr, include_code=True))
-            lbl.setStyleSheet("font-size: 12px; color: #8c5464; font-weight: 600; border: none; background: transparent;")
-            self.binder_prices_pills_layout.addWidget(lbl)
-            self.binder_prices_pills_layout.addStretch()
-            return
-
-        ordered_sources = [s for s in PRICE_SOURCE_ORDER if s in sources] + [
-            s for s in sources.keys() if s not in PRICE_SOURCE_ORDER
-        ]
-
-        if ordered_sources:
-            palette = {
-                "TCGPlayer": ("#ecfdf5", "#15803d", "#86efac", "#d1fae5"),
-                "TCGMatch": ("#eff6ff", "#1d4ed8", "#93c5fd", "#dbeafe"),
-                "Cardmarket": ("#fef2f2", "#be123c", "#fda4af", "#fee2e2"),
-                "PokemonTCG": ("#fef3c7", "#b45309", "#fcd34d", "#fde68a"),
-                "TCGCSV": ("#f5f3ff", "#6d28d9", "#c4b5fd", "#ede9fe"),
-            }
-            for src in ordered_sources:
-                info = sources[src]
-                bg, fg, bd, hover_bg = palette.get(src, ("#f8fafc", "#334155", "#cbd5e1", "#e2e8f0"))
-                val_txt = self._format_source_total(info, active_curr)
-                pill = QLabel(src)
-                pill.setCursor(Qt.CursorShape.PointingHandCursor)
-                pill.setToolTip(
-                    f"{src}\n"
-                    f"{t('Valor del Binder')}: {val_txt}\n"
-                    f"Cartas cotizadas: {info['priced_count']}/{total_cards}"
-                )
-                pill.setStyleSheet(
-                    f"QLabel {{ background-color: {bg}; color: {fg}; border: 1px solid {bd}; "
-                    f"border-radius: 8px; padding: 3px 10px; font-size: 11px; font-weight: bold; }}"
-                    f"QLabel:hover {{ background-color: {hover_bg}; border-color: {fg}; }}"
-                )
-                self.binder_prices_pills_layout.addWidget(pill)
-        else:
-            base_usd = res["base_total_usd"]
-            base_fmt = format_price(base_usd, "USD", target_currency=active_curr, include_code=True)
-            hint_txt = t(
-                "Presiona 'Cotizar Mercado' para comparar precios entre TCGPlayer, TCGMatch y PokemonTCG"
-            )
-            pill = QLabel(t("Mercado Base"))
-            pill.setCursor(Qt.CursorShape.PointingHandCursor)
-            pill.setToolTip(
-                f"{t('Mercado Base')}\n"
-                f"{t('Valor del Binder')}: {base_fmt}\n"
-                f"Cartas con precio base: {res['base_priced_count']}/{total_cards}\n"
-                f"{hint_txt}"
-            )
-            pill.setStyleSheet(
-                "QLabel { background-color: #fff0f3; color: #703043; border: 1px solid #f2a7b7; "
-                "border-radius: 8px; padding: 3px 10px; font-size: 11px; font-weight: bold; }"
-                "QLabel:hover { background-color: #ffe4e9; border-color: #f56b7b; }"
-            )
-            self.binder_prices_pills_layout.addWidget(pill)
-
-        self.binder_prices_pills_layout.addStretch()
+        render_binder_price_pills(self.binder_prices_pills_layout, self.lbl_binder_price_title, res)
 
     def sincronizar_precios_binder_actual(self):
         """Consulta múltiples APIs en vivo para todas las cartas de la carpeta abierta."""
@@ -1245,286 +1124,16 @@ class BinderView(QWidget):
                 row += 1
 
     def _crear_tarjeta_carpeta(self, f_id, f_data):
-        """Crea la tarjeta visual de un Binder con portada física realista Ultra PRO y menú '...' (sin emojis)."""
-        name = f_data.get("name", "Carpeta")
-        color = f_data.get("color", "auto")
-        design = resolve_design_key(f_data.get("design", "Charizard Fuego"))
-        mode = f_data.get("mode", "3x3")
-        custom_image = f_data.get("custom_image") or None
-        locked = bool(f_data.get("locked", False))
-        binder_type = "toploader" if f_data.get("binder_type") == "toploader" else "normal"
-
-        cards_dict = f_data.get("cards", {}).get(mode, {})
-        cant_cartas = len(cards_dict)
-
-        frame = QFrame()
-        frame.setFixedSize(218, 305)
-        frame.setCursor(Qt.CursorShape.PointingHandCursor)
-        frame.setStyleSheet("""
-            QFrame {
-                background-color: #ffffff;
-                border: 1.5px solid #f2c4ce;
-                border-radius: 16px;
-            }
-            QFrame:hover {
-                border: 2px solid #f56b7b;
-                background-color: #fff9fa;
-            }
-        """)
-
-        layout = QVBoxLayout(frame)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(6)
-
-        # Portada física realista del Binder (Issue #13 / #21 / #52)
-        cover = BinderCoverWidget(
-            name=name,
-            design=design,
-            color=color,
-            mode=mode,
-            custom_image=custom_image,
-            locked=locked,
-            advanced_design=f_data.get("advanced_design"),
-            binder_type=binder_type,
-            parent=frame,
-        )
-        cover.setFixedSize(196, 212)
-        self._folder_cover_widgets[f_id] = cover
-        layout.addWidget(cover, alignment=Qt.AlignmentFlag.AlignHCenter)
-
-        # Resumen de precio acumulativo de mercado (solo TCGMatch en vista externa)
-        price_res = self.calcular_precios_carpeta(f_data)
-        src_map = price_res["sources"]
-        active_curr = get_active_currency()
-        tcgmatch_info = src_map.get("TCGMatch")
-        total_cards = price_res["total_cards"]
-        if tcgmatch_info and (
-            float(tcgmatch_info.get("orig") or 0) > 0
-            or float(tcgmatch_info.get("usd") or 0) > 0
-        ):
-            val_txt = self._format_source_total(tcgmatch_info, active_curr)
-            price_summary_txt = f"TCGMatch: {val_txt}"
-            price_tooltip = (
-                f"TCGMatch\n"
-                f"Valor total: {val_txt}\n"
-                f"Cartas cotizadas: {tcgmatch_info['priced_count']}/{total_cards}"
-            )
-        else:
-            zero_txt = format_price(0.0, "USD", target_currency=active_curr, include_code=True)
-            price_summary_txt = f"TCGMatch: {zero_txt}"
-            price_tooltip = (
-                f"TCGMatch\n"
-                f"Sin cartas cotizadas aún (0/{total_cards})\n"
-                f"Abre el binder y presiona 'Cotizar Mercado'"
-            )
-
-        lbl_folder_val = QLabel(price_summary_txt)
-        lbl_folder_val.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_folder_val.setToolTip(price_tooltip)
-        lbl_folder_val.setStyleSheet(
-            "QLabel { background-color: #eff6ff; color: #1d4ed8; border: 1px solid #93c5fd; "
-            "border-radius: 7px; padding: 3px 6px; font-size: 10px; font-weight: 700; }"
-            "QLabel:hover { background-color: #dbeafe; border-color: #1d4ed8; }"
-        )
-        layout.addWidget(lbl_folder_val)
-
-        # Fila inferior: cantidad de cartas + menú '...' de acciones del binder (Issue #21)
-        bottom_row = QHBoxLayout()
-        bottom_row.setContentsMargins(2, 0, 2, 0)
-        bottom_row.setSpacing(6)
-
-        mode_badge = f"{mode} · TopLoader" if binder_type == "toploader" else mode
-        lbl_count = QLabel(f"{cant_cartas} cartas  |  {mode_badge}")
-        lbl_count.setStyleSheet("font-size: 11px; font-weight: 600; color: #703043; border: none; background: transparent;")
-        bottom_row.addWidget(lbl_count)
-        bottom_row.addStretch()
-
-        btn_more = QPushButton("...")
-        btn_more.setFixedSize(30, 24)
-        btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_more.setToolTip(t("Opciones del binder"))
-        btn_more.setStyleSheet("""
-            QPushButton {
-                background: #fff0f4;
-                color: #703043;
-                border: 1.5px solid #f2c4ce;
-                border-radius: 7px;
-                font-size: 13px;
-                font-weight: 800;
-                padding: 0 0 4px 0;
-            }
-            QPushButton:hover {
-                background: #f7a8b8;
-                color: #ffffff;
-                border-color: #f56b7b;
-            }
-        """)
-        btn_more.clicked.connect(
-            lambda ch=False, target_id=f_id, anchor=btn_more: self._abrir_menu_carpeta(target_id, anchor)
-        )
-        bottom_row.addWidget(btn_more)
-
-        layout.addLayout(bottom_row)
-
-        # Hover sincronizado con la portada física 3D + Long-Press para Vista 3D completa (Issue #52)
-        long_press_timer = QTimer(frame)
-        long_press_timer.setSingleShot(True)
-        press_state = {"triggered": False}
-
-        def on_long_press():
-            press_state["triggered"] = True
-            self._abrir_vista_3d_binder(f_id)
-
-        long_press_timer.timeout.connect(on_long_press)
-
-        def on_enter(event):
-            cover.set_hovered(True)
-            QFrame.enterEvent(frame, event)
-
-        def on_leave(event):
-            long_press_timer.stop()
-            cover.set_hovered(False)
-            QFrame.leaveEvent(frame, event)
-
-        def on_frame_press(event):
-            if event.button() == Qt.MouseButton.LeftButton:
-                press_state["triggered"] = False
-                long_press_timer.start(450)
-
-        def on_frame_release(event):
-            if event.button() == Qt.MouseButton.LeftButton:
-                was_long = press_state["triggered"]
-                long_press_timer.stop()
-                if not was_long and frame.rect().contains(event.pos()):
-                    self.abrir_carpeta(f_id, origin_widget=cover)
-
-        frame.enterEvent = on_enter
-        frame.leaveEvent = on_leave
-        frame.mousePressEvent = on_frame_press
-        frame.mouseReleaseEvent = on_frame_release
-        frame.setToolTip(t("Clic para abrir  •  Mantén pulsado para ver en 3D"))
-
-        return frame
+        """Crea la tarjeta visual de un Binder con portada física realista Ultra PRO y menú '...'."""
+        return create_folder_card_widget(self, f_id, f_data)
 
     def _abrir_menu_carpeta(self, folder_id: str, anchor_btn: QPushButton):
         """Despliega el menú contextual '...' con acciones sobre el binder."""
-        folders = self.get_user_folders()
-        f_data = folders.get(folder_id)
-        if not f_data:
-            return
-        name = f_data.get("name", "Carpeta")
-        is_locked = bool(f_data.get("locked", False))
-
-        menu = QMenu(self)
-        from PyQt6.QtGui import QPalette
-        pal = menu.palette()
-        pal.setColor(QPalette.ColorRole.Window, QColor("#0f172a"))
-        pal.setColor(QPalette.ColorRole.Base, QColor("#0f172a"))
-        pal.setColor(QPalette.ColorRole.WindowText, QColor("#f8fafc"))
-        pal.setColor(QPalette.ColorRole.Text, QColor("#f8fafc"))
-        pal.setColor(QPalette.ColorRole.ButtonText, QColor("#f8fafc"))
-        pal.setColor(QPalette.ColorRole.Highlight, QColor("#e25b70"))
-        pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
-        menu.setPalette(pal)
-        menu.setStyleSheet("""
-            QMenu {
-                background-color: #0f172a;
-                color: #f8fafc;
-                border: 1.5px solid #f29ca4;
-                border-radius: 8px;
-                padding: 4px;
-                font-size: 12px;
-            }
-            QMenu::item {
-                padding: 6px 18px 6px 12px;
-                border-radius: 5px;
-                color: #f8fafc;
-                background-color: transparent;
-            }
-            QMenu::item:selected {
-                background-color: #e25b70;
-                color: #ffffff;
-            }
-            QMenu::item:disabled {
-                color: #64748b;
-            }
-            QMenu::separator {
-                height: 1px;
-                background: #334155;
-                margin: 4px 8px;
-            }
-        """)
-
-        act_lock = QAction(t("Desbloquear") if is_locked else t("Bloquear"), menu)
-        act_lock.triggered.connect(lambda: self._toggle_bloquear_carpeta(folder_id))
-        menu.addAction(act_lock)
-
-        act_edit = QAction(t("Editar"), menu)
-        act_edit.setEnabled(not is_locked)
-        act_edit.triggered.connect(lambda: self.abrir_dialogo_editar_carpeta(folder_id))
-        menu.addAction(act_edit)
-
-        act_3d = QAction(t("Ver en 3D"), menu)
-        act_3d.triggered.connect(lambda: self._abrir_vista_3d_binder(folder_id))
-        menu.addAction(act_3d)
-
-        act_dup = QAction(t("Duplicar"), menu)
-        act_dup.triggered.connect(lambda: self._duplicar_carpeta(folder_id))
-        menu.addAction(act_dup)
-
-        menu.addSeparator()
-
-        act_print = QAction(t("Imprimir"), menu)
-        act_print.triggered.connect(lambda: self.open_binder_in_print_requested.emit(folder_id, "print"))
-        menu.addAction(act_print)
-
-        menu.addSeparator()
-
-        act_del = QAction(t("Eliminar"), menu)
-        act_del.setEnabled(not is_locked)
-        act_del.triggered.connect(lambda: self._eliminar_carpeta_directa(folder_id, name))
-        menu.addAction(act_del)
-
-        menu.exec(anchor_btn.mapToGlobal(QPoint(0, anchor_btn.height() + 2)))
+        open_folder_context_menu(self, folder_id, anchor_btn)
 
     def _abrir_vista_3d_binder(self, folder_id: str):
         """Abre el Binder completo en el visor interactivo 3D (Issue #52)."""
-        folders = self.get_user_folders()
-        f_data = folders.get(folder_id)
-        if not f_data:
-            return
-        name = f_data.get("name", "Mi Binder")
-        design = resolve_design_key(f_data.get("design", "Charizard Fuego"))
-        color = f_data.get("color", "auto")
-        mode = f_data.get("mode", "3x3")
-        custom_image = f_data.get("custom_image") or None
-        locked = bool(f_data.get("locked", False))
-        adv = normalize_advanced_design(f_data.get("advanced_design"))
-        b_type = "toploader" if f_data.get("binder_type") == "toploader" else "normal"
-
-        temp_cover = BinderCoverWidget(
-            name=name,
-            design=design,
-            color=color,
-            mode=mode,
-            custom_image=custom_image,
-            locked=locked,
-            advanced_design=adv,
-            binder_type=b_type,
-        )
-        _cfg, _base, spine_col, _strap, _a1, _a2 = temp_cover._effective_colors()
-        front_pix = temp_cover.render_face_pixmap("front", 380, 500, adv.get("back_color"), include_advanced=True)
-        back_pix = temp_cover.render_face_pixmap("back", 380, 500, adv.get("back_color"), include_advanced=True)
-        dlg = Interactive3DViewerDialog(
-            title=name,
-            front_pixmap=front_pix,
-            back_pixmap=back_pix,
-            spine_color=spine_col.name(),
-            edge_color="#e2e8f0",
-            item_type="binder",
-            parent=self,
-        )
-        dlg.exec()
+        open_binder_3d_viewer(self, folder_id)
 
     def _toggle_bloquear_carpeta(self, folder_id: str):
         folders = self.get_user_folders()
@@ -1691,707 +1300,10 @@ class BinderView(QWidget):
         self._abrir_dialogo_binder(edit_folder_id=folder_id)
 
     def _abrir_dialogo_binder(self, edit_folder_id: str | None = None):
-        folders = self.get_user_folders()
-        editing = edit_folder_id is not None and edit_folder_id in folders
-        existing = folders.get(edit_folder_id, {}) if editing else {}
-
-        dlg = QDialog(self)
-        dlg.setWindowTitle(t("Editar Binder") if editing else t("Crear Nuevo Binder"))
-        dlg.setFixedSize(660, 520)
-        dlg.setStyleSheet("""
-            QDialog {
-                background-color: #fff5f7;
-            }
-            QLabel {
-                font-weight: 600;
-                color: #5a2a3a;
-                font-size: 12px;
-            }
-            QLineEdit, QComboBox {
-                border: 2px solid #f7a8b8;
-                border-radius: 10px;
-                padding: 6px 10px;
-                background-color: #ffffff;
-                color: #5a2a3a;
-                font-size: 13px;
-            }
-            QComboBox QAbstractItemView {
-                background-color: #0f172a;
-                color: #ffffff;
-                selection-background-color: #e25b70;
-                selection-color: #ffffff;
-                border: 1.5px solid #f7a8b8;
-                outline: none;
-            }
-            QComboBox QAbstractItemView::item {
-                color: #ffffff;
-                background-color: #0f172a;
-                padding: 6px 10px;
-            }
-            QComboBox QAbstractItemView::item:selected {
-                background-color: #e25b70;
-                color: #ffffff;
-            }
-            QLineEdit:focus, QComboBox:focus {
-                border-color: #f56b7b;
-            }
-            QTabWidget::pane {
-                border: 1.5px solid #f2c4ce;
-                border-radius: 10px;
-                background-color: #ffffff;
-                padding: 6px;
-            }
-            QTabBar::tab {
-                background-color: #ffeef2;
-                color: #703043;
-                border: 1.5px solid #f2c4ce;
-                border-bottom: none;
-                border-top-left-radius: 8px;
-                border-top-right-radius: 8px;
-                padding: 6px 16px;
-                font-weight: 700;
-                font-size: 12px;
-                margin-right: 4px;
-            }
-            QTabBar::tab:selected {
-                background-color: #f56b7b;
-                color: #ffffff;
-                border-color: #e25b70;
-            }
-        """)
-
-        outer_layout = QHBoxLayout(dlg)
-        outer_layout.setContentsMargins(20, 18, 20, 18)
-        outer_layout.setSpacing(18)
-
-        default_design = resolve_design_key(existing.get("design", list(BINDER_DESIGNS.keys())[0]))
-        init_name = existing.get("name", "") if editing else ""
-        init_mode = existing.get("mode", "3x3") if editing else "3x3"
-        init_binder_type = "toploader" if (editing and existing.get("binder_type") == "toploader") else "normal"
-        init_color = existing.get("color", "auto") if editing else "auto"
-        init_custom_image = existing.get("custom_image") if editing else None
-        init_advanced = normalize_advanced_design(existing.get("advanced_design") if editing else None)
-        init_interior = (
-            existing.get("interior_color")
-            if editing and existing.get("interior_color")
-            else get_design_default_interior_color(default_design)
-        )
-        is_custom_initially = bool(
-            editing and (init_custom_image or (init_color and init_color not in ("", "auto", "#ffeef2")))
-        )
-
-        # --- Columna Izquierda: Vista previa física en vivo + muestra de color interior ---
-        preview_panel = QFrame()
-        preview_panel.setFixedWidth(218)
-        preview_panel.setStyleSheet("""
-            QFrame {
-                background-color: #ffffff;
-                border: 1.5px solid #f2c4ce;
-                border-radius: 14px;
-            }
-        """)
-        preview_layout = QVBoxLayout(preview_panel)
-        preview_layout.setContentsMargins(12, 12, 12, 12)
-        preview_layout.setSpacing(8)
-
-        lbl_prev_title = QLabel(t("Vista Previa"))
-        lbl_prev_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_prev_title.setStyleSheet("font-size: 12px; font-weight: 700; color: #8c5464; border: none; background: transparent;")
-        preview_layout.addWidget(lbl_prev_title)
-
-        live_preview = BinderCoverWidget(
-            name=init_name or "Mi Binder",
-            design=default_design,
-            color=init_color,
-            mode=init_mode,
-            custom_image=init_custom_image,
-            advanced_design=init_advanced,
-            binder_type=init_binder_type,
-            parent=preview_panel,
-        )
-        live_preview.setFixedSize(190, 246)
-        preview_layout.addWidget(live_preview, alignment=Qt.AlignmentFlag.AlignCenter)
-
-        lbl_int_prev_title = QLabel(t("Color interior de hojas"))
-        lbl_int_prev_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_int_prev_title.setStyleSheet("font-size: 11px; font-weight: 600; color: #8c5464; border: none; background: transparent;")
-        preview_layout.addWidget(lbl_int_prev_title)
-
-        interior_swatch = QLabel()
-        interior_swatch.setFixedHeight(32)
-        interior_swatch.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        preview_layout.addWidget(interior_swatch)
-        preview_layout.addStretch()
-
-        outer_layout.addWidget(preview_panel)
-
-        # --- Columna Derecha: Formulario con Predefinidos / Personalizar + Color interior ---
-        form_layout = QVBoxLayout()
-        form_layout.setSpacing(8)
-
-        lbl_heading = QLabel(t("Editar Binder") if editing else t("Configura tu Binder"))
-        lbl_heading.setStyleSheet("font-size: 16px; font-weight: 700; color: #5a2a3a;")
-        form_layout.addWidget(lbl_heading)
-
-        # Nombre + Tamaño en fila compacta
-        row_top = QHBoxLayout()
-        row_top.setSpacing(10)
-
-        col_name = QVBoxLayout()
-        col_name.setSpacing(4)
-        col_name.addWidget(QLabel(t("Nombre de la carpeta")))
-        txt_nombre = QLineEdit()
-        txt_nombre.setText(init_name)
-        txt_nombre.setPlaceholderText(t("Ej: Charizards, Set 151, Intercambios..."))
-        col_name.addWidget(txt_nombre)
-        row_top.addLayout(col_name, 2)
-
-        def _style_combo_popup_white_text(cb: QComboBox):
-            from PyQt6.QtGui import QPalette
-            view = cb.view()
-            if view is not None:
-                pal = view.palette()
-                pal.setColor(QPalette.ColorRole.Base, QColor("#0f172a"))
-                pal.setColor(QPalette.ColorRole.Window, QColor("#0f172a"))
-                pal.setColor(QPalette.ColorRole.Text, QColor("#ffffff"))
-                pal.setColor(QPalette.ColorRole.WindowText, QColor("#ffffff"))
-                pal.setColor(QPalette.ColorRole.ButtonText, QColor("#ffffff"))
-                pal.setColor(QPalette.ColorRole.Highlight, QColor("#e25b70"))
-                pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
-                view.setPalette(pal)
-            for i in range(cb.count()):
-                cb.setItemData(i, QColor("#ffffff"), Qt.ItemDataRole.ForegroundRole)
-
-        col_mode = QVBoxLayout()
-        col_mode.setSpacing(4)
-        col_mode.addWidget(QLabel(t("Bolsillos")))
-        combo_tamano = QComboBox()
-        combo_tamano.addItems(BINDER_MODE_ORDER)
-        _style_combo_popup_white_text(combo_tamano)
-        idx_m = combo_tamano.findText(init_mode)
-        if idx_m >= 0:
-            combo_tamano.setCurrentIndex(idx_m)
-        col_mode.addWidget(combo_tamano)
-        row_top.addLayout(col_mode, 1)
-
-        form_layout.addLayout(row_top)
-
-        # Selector de Tipo de Binder (Normal vs TopLoader, Issue #79)
-        type_row = QHBoxLayout()
-        type_row.setSpacing(8)
-        type_row.addWidget(QLabel(t("Tipo de Binder")))
-        btn_type_normal = QPushButton(t("Normal"))
-        btn_type_toploader = QPushButton(t("TopLoader"))
-        for tb in (btn_type_normal, btn_type_toploader):
-            tb.setFixedHeight(28)
-            tb.setCursor(Qt.CursorShape.PointingHandCursor)
-        type_row.addWidget(btn_type_normal, 1)
-        type_row.addWidget(btn_type_toploader, 1)
-        form_layout.addLayout(type_row)
-
-        # Estado mutable del diálogo
-        state = {
-            "custom_color": init_color if (init_color and init_color not in ("auto", "#ffeef2")) else "#1e1b26",
-            "custom_image": init_custom_image,
-            "interior_color": init_interior,
-            "interior_overridden": bool(editing and existing.get("interior_color")),
-            "advanced_design": init_advanced,
-            "binder_type": init_binder_type,
-        }
-
-        # Pestañas: Predefinidos vs Personalizar
-        tabs = QTabWidget()
-
-        # -- Tab 1: Predefinidos --
-        tab_predef = QWidget()
-        tab_predef.setStyleSheet("background: transparent;")
-        predef_layout = QVBoxLayout(tab_predef)
-        predef_layout.setContentsMargins(10, 10, 10, 10)
-        predef_layout.setSpacing(8)
-
-        predef_layout.addWidget(QLabel(t("Diseño predefinido (asigna portada, color e interior)")))
-        combo_diseno = QComboBox()
-        combo_diseno.addItems(list(BINDER_DESIGNS.keys()))
-        _style_combo_popup_white_text(combo_diseno)
-        idx_d = combo_diseno.findText(default_design)
-        if idx_d >= 0:
-            combo_diseno.setCurrentIndex(idx_d)
-        predef_layout.addWidget(combo_diseno)
-
-        lbl_predef_hint = QLabel(
-            t("Cada diseño aplica automáticamente su color de carpeta, ilustración y color interior recomendado.")
-        )
-        lbl_predef_hint.setWordWrap(True)
-        lbl_predef_hint.setStyleSheet("font-size: 11px; font-weight: 400; color: #8c5464;")
-        predef_layout.addWidget(lbl_predef_hint)
-        predef_layout.addStretch()
-        tabs.addTab(tab_predef, t("Predefinidos"))
-
-        # -- Tab 2: Personalizar --
-        tab_custom = QWidget()
-        tab_custom.setStyleSheet("background: transparent;")
-        custom_layout = QVBoxLayout(tab_custom)
-        custom_layout.setContentsMargins(10, 10, 10, 10)
-        custom_layout.setSpacing(8)
-
-        custom_layout.addWidget(QLabel(t("Color completo de la carpeta")))
-        btn_cover_color = QPushButton()
-        btn_cover_color.setFixedHeight(32)
-        btn_cover_color.setCursor(Qt.CursorShape.PointingHandCursor)
-        custom_layout.addWidget(btn_cover_color)
-
-        custom_layout.addWidget(QLabel(t("Imagen de portada (opcional, soporta PNG transparente)")))
-        img_row = QHBoxLayout()
-        img_row.setSpacing(8)
-        btn_pick_img = QPushButton(t("Elegir imagen..."))
-        btn_pick_img.setFixedHeight(32)
-        btn_pick_img.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_pick_img.setProperty("class", "pill")
-
-        btn_clear_img = QPushButton(t("Quitar imagen"))
-        btn_clear_img.setFixedHeight(32)
-        btn_clear_img.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_clear_img.setProperty("class", "pill")
-
-        img_row.addWidget(btn_pick_img, 1)
-        img_row.addWidget(btn_clear_img)
-        custom_layout.addLayout(img_row)
-
-        lbl_img_file = QLabel("")
-        lbl_img_file.setStyleSheet("font-size: 11px; font-weight: 400; color: #703043;")
-        custom_layout.addWidget(lbl_img_file)
-        custom_layout.addStretch()
-        tabs.addTab(tab_custom, t("Personalizar"))
-
-        if is_custom_initially:
-            tabs.setCurrentIndex(1)
-
-        form_layout.addWidget(tabs)
-
-        # Sección: Color del interior del binder (aplica a ambos modos)
-        form_layout.addWidget(QLabel(t("Color del interior del binder (fondo de las páginas)")))
-        int_row = QHBoxLayout()
-        int_row.setSpacing(8)
-        btn_interior_color = QPushButton()
-        btn_interior_color.setFixedHeight(32)
-        btn_interior_color.setCursor(Qt.CursorShape.PointingHandCursor)
-
-        btn_reset_interior = QPushButton(t("Por defecto"))
-        btn_reset_interior.setFixedHeight(32)
-        btn_reset_interior.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_reset_interior.setProperty("class", "pill")
-
-        int_row.addWidget(btn_interior_color, 1)
-        int_row.addWidget(btn_reset_interior)
-        form_layout.addLayout(int_row)
-
-        def _contrast_text(hex_col: str) -> str:
-            c = QColor(hex_col)
-            if not c.isValid():
-                return "#ffffff"
-            luma = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
-            return "#1e293b" if luma > 160 else "#ffffff"
-
-        def refresh_ui():
-            is_custom = tabs.currentIndex() == 1
-            cur_design = combo_diseno.currentText()
-            if not state["interior_overridden"] and not is_custom:
-                state["interior_color"] = get_design_default_interior_color(cur_design)
-
-            # Botón color de portada (Personalizar)
-            cc = state["custom_color"]
-            btn_cover_color.setText(f"{t('Color de carpeta')}: {cc.upper()}")
-            btn_cover_color.setStyleSheet(
-                f"background-color: {cc}; color: {_contrast_text(cc)}; "
-                f"border: 2px solid #5a2a3a; border-radius: 9px; font-weight: 700;"
-            )
-
-            # Etiqueta archivo imagen personalizada
-            if state["custom_image"]:
-                lbl_img_file.setText(f"{t('Imagen')}: {os.path.basename(state['custom_image'])}")
-                btn_clear_img.setEnabled(True)
-            else:
-                lbl_img_file.setText(t("Sin imagen personalizada (se usará color liso minimalista)"))
-                btn_clear_img.setEnabled(False)
-
-            # Botón y swatch de color interior
-            ic = state["interior_color"]
-            ic_txt = _contrast_text(ic)
-            btn_interior_color.setText(f"{t('Interior')}: {ic.upper()}")
-            btn_interior_color.setStyleSheet(
-                f"background-color: {ic}; color: {ic_txt}; "
-                f"border: 2px solid #5a2a3a; border-radius: 9px; font-weight: 700;"
-            )
-            interior_swatch.setText(ic.upper())
-            interior_swatch.setStyleSheet(
-                f"background-color: {ic}; color: {ic_txt}; "
-                f"border: 1.5px solid #cbd5e1; border-radius: 8px; font-size: 11px; font-weight: 700;"
-            )
-
-            # Estilo de botones Normal vs TopLoader
-            is_tl = state["binder_type"] == "toploader"
-            btn_type_normal.setStyleSheet(
-                "QPushButton { background-color: #f56b7b; color: #ffffff; border: 2px solid #e25b70; "
-                "border-radius: 9px; font-weight: 700; font-size: 12px; }"
-                if not is_tl else
-                "QPushButton { background-color: #ffffff; color: #703043; border: 1.5px solid #f2c4ce; "
-                "border-radius: 9px; font-weight: 600; font-size: 12px; }"
-                "QPushButton:hover { background-color: #ffeef2; }"
-            )
-            btn_type_toploader.setStyleSheet(
-                "QPushButton { background-color: #0284c7; color: #ffffff; border: 2px solid #38bdf8; "
-                "border-radius: 9px; font-weight: 700; font-size: 12px; }"
-                if is_tl else
-                "QPushButton { background-color: #ffffff; color: #0369a1; border: 1.5px solid #bae6fd; "
-                "border-radius: 9px; font-weight: 600; font-size: 12px; }"
-                "QPushButton:hover { background-color: #e0f2fe; }"
-            )
-
-            # Actualizar vista previa 3D
-            if is_custom:
-                live_preview.set_binder_props(
-                    name=txt_nombre.text().strip() or "Mi Binder",
-                    design="Ultra PRO Minimalista",
-                    color=state["custom_color"],
-                    mode=combo_tamano.currentText(),
-                    custom_image=state["custom_image"],
-                    advanced_design=state["advanced_design"],
-                    binder_type=state["binder_type"],
-                )
-            else:
-                live_preview.set_binder_props(
-                    name=txt_nombre.text().strip() or "Mi Binder",
-                    design=cur_design,
-                    color="auto",
-                    mode=combo_tamano.currentText(),
-                    custom_image=None,
-                    advanced_design=state["advanced_design"],
-                    binder_type=state["binder_type"],
-                )
-
-        def choose_cover_color():
-            initial = QColor(state["custom_color"])
-            c = QColorDialog.getColor(initial, dlg, t("Color de portada"))
-            if c.isValid():
-                state["custom_color"] = c.name()
-                refresh_ui()
-
-        def choose_custom_image():
-            file_path, _ = QFileDialog.getOpenFileName(
-                dlg,
-                t("Seleccionar imagen para portada del Binder"),
-                "",
-                "Imágenes (*.png *.jpg *.jpeg *.webp *.bmp)"
-            )
-            if file_path and os.path.exists(file_path):
-                state["custom_image"] = file_path
-                refresh_ui()
-
-        def clear_custom_image():
-            state["custom_image"] = None
-            refresh_ui()
-
-        def choose_interior_color():
-            initial = QColor(state["interior_color"])
-            c = QColorDialog.getColor(initial, dlg, t("Color del interior del binder"))
-            if c.isValid():
-                state["interior_color"] = c.name()
-                state["interior_overridden"] = True
-                refresh_ui()
-
-        def reset_interior_color():
-            state["interior_overridden"] = False
-            state["interior_color"] = (
-                "#18181e" if tabs.currentIndex() == 1
-                else get_design_default_interior_color(combo_diseno.currentText())
-            )
-            refresh_ui()
-
-        def set_binder_type(new_type: str):
-            state["binder_type"] = "toploader" if new_type == "toploader" else "normal"
-            refresh_ui()
-
-        btn_type_normal.clicked.connect(lambda: set_binder_type("normal"))
-        btn_type_toploader.clicked.connect(lambda: set_binder_type("toploader"))
-        btn_cover_color.clicked.connect(choose_cover_color)
-        btn_pick_img.clicked.connect(choose_custom_image)
-        btn_clear_img.clicked.connect(clear_custom_image)
-        btn_interior_color.clicked.connect(choose_interior_color)
-        btn_reset_interior.clicked.connect(reset_interior_color)
-        txt_nombre.textChanged.connect(lambda _: refresh_ui())
-        combo_diseno.currentTextChanged.connect(lambda _: refresh_ui())
-        combo_tamano.currentTextChanged.connect(lambda _: refresh_ui())
-        tabs.currentChanged.connect(lambda _: refresh_ui())
-
-        refresh_ui()
-
-        form_layout.addStretch()
-
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(10)
-
-        def open_advanced_studio():
-            refresh_ui()
-            studio = AdvancedCoverStudioDialog(
-                item_type="binder",
-                name=txt_nombre.text().strip() or "Mi Binder",
-                design_name=combo_diseno.currentText(),
-                custom_color=state["custom_color"],
-                custom_image=state["custom_image"] if tabs.currentIndex() == 1 else None,
-                advanced_design=state["advanced_design"],
-                face_renderer=live_preview.render_face_pixmap,
-                interior_color=state["interior_color"],
-                parent=dlg,
-            )
-            if studio.exec() == QDialog.DialogCode.Accepted:
-                state["advanced_design"] = studio.get_advanced_design()
-                refresh_ui()
-
-        btn_advanced = QPushButton(t("Avanzado"))
-        btn_advanced.setFixedHeight(36)
-        btn_advanced.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_advanced.setToolTip(t("Personalización avanzada con stickers, figuras, parte trasera y vista 3D"))
-        btn_advanced.setStyleSheet("""
-            QPushButton {
-                background-color: #0ea5e9;
-                color: #ffffff;
-                border: 2px solid #0284c7;
-                border-radius: 10px;
-                padding: 4px 16px;
-                font-weight: 700;
-            }
-            QPushButton:hover {
-                background-color: #0284c7;
-            }
-        """)
-        btn_advanced.clicked.connect(open_advanced_studio)
-
-        btn_cancel = QPushButton(t("Cancelar"))
-        btn_cancel.setFixedHeight(36)
-        btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_cancel.setStyleSheet("""
-            QPushButton {
-                background-color: #ffffff;
-                color: #703043;
-                border: 2px solid #f2c4ce;
-                border-radius: 10px;
-                padding: 4px 16px;
-                font-weight: 600;
-            }
-            QPushButton:hover { background-color: #ffeef2; }
-        """)
-        btn_cancel.clicked.connect(dlg.reject)
-
-        btn_save = QPushButton(t("Guardar Cambios") if editing else t("Crear Carpeta"))
-        btn_save.setFixedHeight(36)
-        btn_save.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_save.setStyleSheet("""
-            QPushButton {
-                background-color: #f7a8b8;
-                color: #ffffff;
-                border: 2px solid #f29ca4;
-                border-radius: 10px;
-                padding: 4px 20px;
-                font-weight: 700;
-            }
-            QPushButton:hover {
-                background-color: #f56b7b;
-                border-color: #f5475c;
-            }
-        """)
-
-        def on_save():
-            nombre = txt_nombre.text().strip()
-            if not nombre:
-                QMessageBox.warning(dlg, t("Aviso"), t("Debes ingresar un nombre para la carpeta."))
-                return
-
-            is_custom = tabs.currentIndex() == 1
-            final_design = "Ultra PRO Minimalista" if is_custom else combo_diseno.currentText()
-            final_color = state["custom_color"] if is_custom else "auto"
-            final_interior = state["interior_color"]
-            final_mode = combo_tamano.currentText()
-
-            # Persistir imagen personalizada en BINDER_COVERS_DIR para que no se pierda si mueven el archivo original
-            final_custom_image = None
-            if is_custom and state["custom_image"]:
-                src_path = state["custom_image"]
-                if os.path.isabs(src_path) and os.path.exists(src_path):
-                    try:
-                        os.makedirs(BINDER_COVERS_DIR, exist_ok=True)
-                        abs_covers = os.path.abspath(BINDER_COVERS_DIR)
-                        if os.path.abspath(src_path).startswith(abs_covers):
-                            final_custom_image = os.path.basename(src_path)
-                        else:
-                            import time
-                            ext = os.path.splitext(src_path)[1].lower() or ".png"
-                            fname = f"cover_{int(time.time() * 1000)}{ext}"
-                            shutil.copy2(src_path, os.path.join(BINDER_COVERS_DIR, fname))
-                            final_custom_image = fname
-                    except Exception as e:
-                        print(f"Error copiando imagen personalizada de binder: {e}")
-                        final_custom_image = src_path
-                else:
-                    final_custom_image = src_path
-
-            if editing:
-                f_obj = folders[edit_folder_id]
-                old_mode = f_obj.get("mode", "3x3")
-                f_obj["name"] = nombre
-                f_obj["design"] = final_design
-                f_obj["color"] = final_color
-                f_obj["custom_image"] = final_custom_image
-                f_obj["interior_color"] = final_interior
-                f_obj["mode"] = final_mode
-                f_obj["binder_type"] = state["binder_type"]
-                f_obj["advanced_design"] = state["advanced_design"]
-                f_obj.setdefault("cards", {m_key: {} for m_key in BINDER_MODES})
-                for m_key in BINDER_MODES:
-                    f_obj["cards"].setdefault(m_key, {})
-
-                if old_mode != final_mode:
-                    self._reflow_folder_cards_for_mode(f_obj, old_mode, final_mode)
-
-                self.save_binder_data()
-                self.render_folders_grid()
-                self.update_folder_combo()
-
-                # Si estamos editando el binder actualmente abierto, refrescar en vivo
-                if self.current_folder_id == edit_folder_id and self.main_stack.currentWidget() == self.binder_pages_widget:
-                    self.current_mode = final_mode
-                    if old_mode != final_mode:
-                        self.current_spread_index = 0
-                        if hasattr(self, "selected_slot"):
-                            self.selected_slot = None
-                        if hasattr(self, "btn_quitar"):
-                            self.btn_quitar.setEnabled(False)
-                    self.update_spread(direction=0)
-                    self.actualizar_resumen_precios_binder()
-
-                show_toast(f"{t('Binder actualizado')}: {nombre}", "success")
-                dlg.accept()
-            else:
-                import time
-                new_id = f"folder_{int(time.time() * 1000)}"
-                folders[new_id] = {
-                    "name": nombre,
-                    "color": final_color,
-                    "design": final_design,
-                    "custom_image": final_custom_image,
-                    "interior_color": final_interior,
-                    "advanced_design": state["advanced_design"],
-                    "locked": False,
-                    "mode": final_mode,
-                    "binder_type": state["binder_type"],
-                    "cards": {m_key: {} for m_key in BINDER_MODES},
-                }
-                self.save_binder_data()
-                self.current_folder_id = new_id
-                self.current_mode = final_mode
-                self.current_spread_index = 0
-                self.render_folders_grid()
-                show_toast(f"Carpeta '{nombre}' creada con éxito", "info")
-                dlg.accept()
-                self.abrir_carpeta(new_id)
-
-        btn_save.clicked.connect(on_save)
-        btn_row.addWidget(btn_advanced)
-        btn_row.addStretch()
-        btn_row.addWidget(btn_cancel)
-        btn_row.addWidget(btn_save)
-        form_layout.addLayout(btn_row)
-
-        outer_layout.addLayout(form_layout, 1)
-        dlg.exec()
+        open_binder_editor_dialog(self, edit_folder_id=edit_folder_id)
 
     def abrir_dialogo_administrar_carpetas(self):
-        dlg = QDialog(self)
-        dlg.setWindowTitle(t("Administrar Carpetas"))
-        dlg.setFixedSize(360, 240)
-        dlg.setStyleSheet("""
-            QDialog {
-                background-color: #fff5f7;
-            }
-            QLabel {
-                font-weight: 600;
-                color: #5a2a3a;
-                font-size: 12px;
-            }
-            QComboBox {
-                border: 2px solid #f7a8b8;
-                border-radius: 10px;
-                padding: 6px;
-                background-color: white;
-            }
-        """)
-
-        layout = QVBoxLayout(dlg)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(12)
-
-        layout.addWidget(QLabel(t("Selecciona una carpeta para eliminar:")))
-        combo = QComboBox()
-        folders = self.get_user_folders()
-        for f_id, f_data in folders.items():
-            combo.addItem(f_data.get('name', f_id), f_id)
-        layout.addWidget(combo)
-
-        btn_del = QPushButton(t("Eliminar Carpeta"))
-        btn_del.setStyleSheet("""
-            QPushButton {
-                background-color: #fee2e2;
-                color: #dc2626;
-                border: 1.5px solid #fca5a5;
-                font-weight: bold;
-                border-radius: 10px;
-                padding: 6px;
-            }
-            QPushButton:hover {
-                background-color: #fecaca;
-                border-color: #ef4444;
-            }
-        """)
-        btn_del.setFixedHeight(34)
-        btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
-
-        def on_eliminar():
-            if combo.count() <= 0:
-                return
-            target_id = combo.currentData()
-            target_name = combo.currentText()
-            resp = QMessageBox.question(
-                dlg,
-                t("Confirmar Eliminación"),
-                f"{t('¿Seguro que deseas eliminar la carpeta')} '{target_name}'? {t('Las cartas que contenía dejarán de estar asignadas a este binder (seguirán en tu colección general).')}",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-            )
-            if resp == QMessageBox.StandardButton.Yes:
-                if target_id in folders:
-                    del folders[target_id]
-                self.save_binder_data()
-                if self.current_folder_id == target_id:
-                    self.current_folder_id = next(iter(folders.keys())) if folders else None
-                show_toast(t("Carpeta eliminada"), "info")
-                self.render_folders_grid()
-                self.inventory.update_usage_badges()
-                dlg.accept()
-                if not folders or not self.current_folder_id:
-                    self.mostrar_vista_carpetas()
-                else:
-                    self.update_folder_combo()
-                    self.update_spread(direction=0)
-
-        btn_del.clicked.connect(on_eliminar)
-        layout.addWidget(btn_del)
-
-        btn_close = QPushButton(t("Cerrar"))
-        btn_close.setProperty("class", "pill")
-        btn_close.setFixedHeight(32)
-        btn_close.clicked.connect(dlg.accept)
-        layout.addStretch()
-        layout.addWidget(btn_close)
-
-        dlg.exec()
+        open_manage_folders_dialog(self)
 
     def get_selected_slots(self):
         selected = []
@@ -2471,91 +1383,16 @@ class BinderView(QWidget):
             self.btn_crear_carpeta_main.setText(f"+ {t('Nueva Carpeta')}")
         
     def load_binder_data(self):
-        if os.path.exists(BINDER_DATA_FILE):
-            try:
-                with open(BINDER_DATA_FILE, 'r', encoding='utf-8') as f:
-                    self.binder_data = json.load(f)
-            except:
-                self.binder_data = {}
-        
-        # Ensure user section exists
-        if self.usuario not in self.binder_data:
-            self.binder_data[self.usuario] = {}
-            
-        user_data = self.binder_data[self.usuario]
-        
-        # Si no tiene estructura de folders, migrar solo si existían cartas previas
-        if "folders" not in user_data:
-            existing_cards = {
-                "2x2": user_data.get("2x2", {}),
-                "3x3": user_data.get("3x3", {}),
-                "4x3": user_data.get("4x3", {}),
-                "3x4": user_data.get("3x4", {}),
-                "4x4": user_data.get("4x4", {})
-            }
-            has_existing = any(len(v) > 0 for v in existing_cards.values())
-            if has_existing:
-                user_data["folders"] = {
-                    "default": {
-                        "name": "Mi Carpeta",
-                        "color": "#ffeef2",
-                        "design": "Clásico Rosa",
-                        "mode": "3x3",
-                        "cards": existing_cards
-                    }
-                }
-            else:
-                user_data["folders"] = {}
+        self.binder_data, needs_save = load_binder_file(BINDER_DATA_FILE, self.usuario)
+        if needs_save:
             self.save_binder_data()
 
     def save_binder_data(self):
-        with open(BINDER_DATA_FILE, 'w', encoding='utf-8') as f:
-            json.dump(self.binder_data, f, indent=4)
-            
+        save_binder_file(BINDER_DATA_FILE, self.binder_data)
+
     def _reflow_folder_cards_for_mode(self, folder_obj: dict, old_mode: str, new_mode: str) -> None:
-        """
-        Reajusta (reflow) las cartas del binder al cambiar su cuadrícula (ej. 3x3 -> 2x2,
-        2x2 -> 3x3, 3x4 -> 4x4, etc.) preservando el orden secuencial (página, bolsillo)
-        para que todas las cartas se mantengan visibles y no existan cuadrículas separadas.
-        """
-        if not folder_obj or old_mode == new_mode or new_mode not in BINDER_MODES:
-            return
-
-        cards_by_mode = folder_obj.setdefault("cards", {})
-        for m_key in BINDER_MODES:
-            cards_by_mode.setdefault(m_key, {})
-
-        old_cards = cards_by_mode.get(old_mode, {})
-        if not old_cards:
-            # Si el modo anterior estaba vacío, conservar lo que pudiera existir en new_mode
-            return
-
-        ordered_entries = []
-        for raw_key, card_entry in old_cards.items():
-            if card_entry is None:
-                continue
-            try:
-                p_str, s_str = str(raw_key).split("_", 1)
-                page_idx = int(p_str)
-                slot_idx = int(s_str)
-            except (ValueError, TypeError):
-                page_idx, slot_idx = 10**9, 10**9
-            ordered_entries.append((page_idx, slot_idx, str(raw_key), card_entry))
-
-        ordered_entries.sort(key=lambda item: (item[0], item[1], item[2]))
-
-        new_cfg = BINDER_MODES[new_mode]
-        slots_per_page = max(1, int(new_cfg["rows"]) * int(new_cfg["cols"]))
-
-        reflowed = {}
-        for idx, (_p, _s, _k, card_entry) in enumerate(ordered_entries):
-            new_page = idx // slots_per_page
-            new_slot = idx % slots_per_page
-            reflowed[f"{new_page}_{new_slot}"] = copy.deepcopy(card_entry)
-
-        for m_key in BINDER_MODES:
-            cards_by_mode[m_key] = {}
-        cards_by_mode[new_mode] = reflowed
+        """Reajusta secuencialmente las cartas del binder al cambiar su cuadrícula."""
+        reflow_folder_cards_for_mode(folder_obj, old_mode, new_mode)
 
     def _get_current_cards_dict(self, mode=None) -> dict:
         folders = self.get_user_folders()
@@ -2738,6 +1575,60 @@ class BinderView(QWidget):
             return f"{t('Portada')}  |  {t('Página')} {p_right + 1}"
         return f"{t('Página')} {p_left + 1} - {p_right + 1}"
 
+    def _get_responsive_metrics(self, mode: str | None = None) -> dict:
+        """Calcula dimensiones responsivas del pliego según el espacio actual de spread_stack."""
+        target_mode = mode if mode else self.current_mode
+        avail_w = 0
+        avail_h = 0
+        if hasattr(self, "spread_stack") and self.spread_stack is not None:
+            avail_w = self.spread_stack.width()
+            avail_h = self.spread_stack.height()
+        if (avail_w < 200 or avail_h < 150) and hasattr(self, "main_stack") and self.main_stack is not None:
+            avail_w = max(avail_w, self.main_stack.width() - 32)
+            avail_h = max(avail_h, self.main_stack.height() - 220)
+        return compute_responsive_binder_metrics(target_mode, avail_w, avail_h)
+
+    def _apply_responsive_spread_size(self, force: bool = False):
+        """Ajusta en vivo el tamaño del binder abierto cuando cambia el tamaño disponible."""
+        if not self.is_inside_binder():
+            return
+        if (
+            self._active_flip_overlay is not None
+            or self._active_open_overlay is not None
+            or self._drag_turn_state is not None
+        ):
+            return
+        current_spread = self.spread_stack.currentWidget() if hasattr(self, "spread_stack") else None
+        if not current_spread or not isinstance(current_spread, BinderSpreadFrame):
+            return
+
+        metrics = self._get_responsive_metrics(self.current_mode)
+        if not force and self._last_spread_metrics == metrics:
+            return
+        self._last_spread_metrics = dict(metrics)
+
+        current_spread.set_spine_spacing(metrics["spine_spacing"])
+        for page in (self.page_left, self.page_right):
+            if isinstance(page, BinderPage):
+                page.set_slot_dimensions(
+                    metrics["slot_w"],
+                    metrics["slot_h"],
+                    metrics["card_w"],
+                    metrics["card_h"],
+                    slot_spacing=metrics["slot_spacing"],
+                    page_margin=metrics["page_margin"],
+                )
+            elif isinstance(page, BinderInsideCoverWidget):
+                page.set_slot_dimensions(
+                    metrics["slot_w"],
+                    metrics["slot_h"],
+                    slot_spacing=metrics["slot_spacing"],
+                    page_margin=metrics["page_margin"],
+                )
+        if current_spread.layout():
+            current_spread.layout().activate()
+        current_spread.update()
+
     def create_spread_widget(self, spread_index, mode=None):
         folder_name, design, color, _ = self._get_current_folder_theme()
         _custom_img, interior_color, _locked = self._get_current_folder_extra()
@@ -2756,7 +1647,9 @@ class BinderView(QWidget):
         p_idx_1, p_idx_2 = self._spread_page_indices(spread_index)
 
         target_mode = mode if mode else self.current_mode
-        cfg = BINDER_MODES.get(target_mode, BINDER_MODES["3x3"])
+        cfg = self._get_responsive_metrics(target_mode)
+        self._last_spread_metrics = dict(cfg)
+        spread_widget.set_spine_spacing(cfg["spine_spacing"])
 
         if p_idx_1 is None:
             adv_design = self.get_user_folders().get(self.current_folder_id, {}).get("advanced_design")
@@ -2769,6 +1662,8 @@ class BinderView(QWidget):
                 interior_color=interior_color,
                 advanced_design=adv_design,
                 locked=_locked,
+                slot_spacing=cfg["slot_spacing"],
+                page_margin=cfg["page_margin"],
             )
             page_left.edit_inside_requested.connect(self.editar_interior_portada_actual)
         else:
@@ -2783,6 +1678,8 @@ class BinderView(QWidget):
                 is_left=True,
                 interior_color=interior_color,
                 binder_type=binder_type,
+                slot_spacing=cfg["slot_spacing"],
+                page_margin=cfg["page_margin"],
             )
             self.populate_page(page_left, p_idx_1, target_mode)
 
@@ -2797,6 +1694,8 @@ class BinderView(QWidget):
             is_left=False,
             interior_color=interior_color,
             binder_type=binder_type,
+            slot_spacing=cfg["slot_spacing"],
+            page_margin=cfg["page_margin"],
         )
         self.populate_page(page_right, p_idx_2, target_mode)
 
@@ -3111,14 +2010,14 @@ class BinderView(QWidget):
                 nombre = carta.nombre
                 nombre_archivo = nombre.lower().replace(" ", "_")
 
-                pixmap = get_webp_pixmap(card_id, nombre, c_lang, size=(cfg["card_w"], cfg["card_h"]))
+                pixmap = get_webp_pixmap(card_id, nombre, c_lang, size=None, variante=card_var)
                 if not pixmap:
-                    pixmap = get_pixmap_from_zip(nombre_archivo, size=(cfg["card_w"], cfg["card_h"]), id_api=card_id)
+                    pixmap = get_pixmap_from_zip(nombre_archivo, size=(360, 504), id_api=card_id)
                 if not pixmap:
                     ruta_alt = os.path.join(IMAGES_DIR, f"{nombre_archivo}_{card_id}.webp")
-                    pixmap = get_cached_pixmap(ruta_alt, cfg["card_w"], cfg["card_h"])
+                    pixmap = get_cached_pixmap(ruta_alt)
                 if not pixmap or pixmap.isNull():
-                    pixmap = get_card_placeholder_pixmap((cfg["card_w"], cfg["card_h"]), nombre)
+                    pixmap = get_card_placeholder_pixmap((slot.card_w, slot.card_h), nombre)
 
                 slot.set_card(
                     card_id, nombre_archivo, pixmap,
@@ -3187,26 +2086,11 @@ class BinderView(QWidget):
 
     @staticmethod
     def _extract_sleeve_color(card_info) -> str | None:
-        if isinstance(card_info, dict):
-            val = card_info.get("sleeve_color")
-            return str(val).strip() or None if val else None
-        return None
+        return extract_sleeve_color(card_info)
 
     def _parse_card_entry(self, card_info) -> tuple[str | None, str, str]:
         """Extrae (card_id, idioma, variante) de una entrada almacenada en binder_data."""
-        card_id = None
-        card_lang = "en"
-        card_var = "Normal"
-        if isinstance(card_info, dict):
-            card_id = card_info.get("id_api")
-            card_lang = card_info.get("idioma") or "en"
-            card_var = card_info.get("variante") or "Normal"
-        elif isinstance(card_info, str):
-            if ":" in card_info:
-                card_id, card_lang = card_info.split(":", 1)
-            else:
-                card_id = card_info
-        return card_id, card_lang, card_var
+        return parse_card_entry(card_info)
 
     def _render_card_entry_into_slot(self, slot_widget, card_info, animate_insert: bool = False):
         """Carga los datos e imagen de card_info en slot_widget usando caché de metadatos e imágenes."""
@@ -3216,66 +2100,36 @@ class BinderView(QWidget):
         sleeve_col = self._extract_sleeve_color(card_info)
         if not card_id:
             return
-        cfg = BINDER_MODES.get(self.current_mode, BINDER_MODES["3x3"])
         carta = self._get_card_meta(card_id, card_lang)
         if carta:
             n_archivo = carta.nombre.lower().replace(" ", "_")
             c_lang = carta.idioma or card_lang
-            pixmap = get_webp_pixmap(card_id, carta.nombre, c_lang, size=(cfg["card_w"], cfg["card_h"]))
+            pixmap = get_webp_pixmap(
+                card_id, carta.nombre, c_lang, size=None, variante=card_var
+            )
             if not pixmap:
-                pixmap = get_pixmap_from_zip(n_archivo, size=(cfg["card_w"], cfg["card_h"]), id_api=card_id)
+                pixmap = get_pixmap_from_zip(n_archivo, size=(360, 504), id_api=card_id)
             if not pixmap:
                 ruta_alt = os.path.join(IMAGES_DIR, f"{n_archivo}_{card_id}.webp")
-                pixmap = get_cached_pixmap(ruta_alt, cfg["card_w"], cfg["card_h"])
+                pixmap = get_cached_pixmap(ruta_alt)
             if not pixmap or pixmap.isNull():
-                pixmap = get_card_placeholder_pixmap((cfg["card_w"], cfg["card_h"]), carta.nombre)
+                pixmap = get_card_placeholder_pixmap((slot_widget.card_w, slot_widget.card_h), carta.nombre)
             slot_widget.set_card(
                 card_id, n_archivo, pixmap,
                 idioma=c_lang, variante=card_var, carta=carta,
                 animate_insert=animate_insert, sleeve_color=sleeve_col,
             )
 
-    def get_used_card_counts_across_all_binders(self) -> tuple[dict[tuple[str, str], int], dict[str, int]]:
+    def get_used_card_counts_across_all_binders(self) -> tuple[dict[tuple, int], dict[str, int]]:
         """
         Cuenta todas las copias colocadas de cada carta sumando TODOS los binders del usuario (Issue #24).
-        Retorna (exact_counts[(id_api, idioma)], no_lang_counts[id_api]).
+        Retorna (exact_counts[(id_api, idioma, variante) y (id_api, idioma)], no_lang_counts[id_api]).
         """
-        exact_counts: dict[tuple[str, str], int] = {}
-        no_lang_counts: dict[str, int] = {}
-        folders = self.get_user_folders()
-        for f_data in folders.values():
-            if not isinstance(f_data, dict):
-                continue
-            mode = f_data.get("mode", "3x3")
-            cards_by_mode = f_data.get("cards", {})
-            if not isinstance(cards_by_mode, dict):
-                continue
-            cards_dict = cards_by_mode.get(mode, {})
-            if not isinstance(cards_dict, dict):
-                continue
-            for entry in cards_dict.values():
-                if not entry:
-                    continue
-                if isinstance(entry, dict):
-                    cid = entry.get("id_api")
-                    if cid:
-                        lang = entry.get("idioma")
-                        if lang:
-                            key = (str(cid), str(lang))
-                            exact_counts[key] = exact_counts.get(key, 0) + 1
-                        else:
-                            no_lang_counts[str(cid)] = no_lang_counts.get(str(cid), 0) + 1
-                elif isinstance(entry, str):
-                    if ":" in entry:
-                        cid, lang = entry.split(":", 1)
-                        key = (cid, lang)
-                        exact_counts[key] = exact_counts.get(key, 0) + 1
-                    else:
-                        no_lang_counts[entry] = no_lang_counts.get(entry, 0) + 1
-        return exact_counts, no_lang_counts
+        return count_used_cards_across_folders(self.get_user_folders())
 
-    def get_owned_copies(self, card_id: str, idioma: str | None = None) -> int:
-        """Retorna el total de copias que posee el usuario en su colección general para esa carta."""
+    def get_owned_copies(self, card_id: str, idioma: str | None = None, variante: str | None = None) -> int:
+        """Retorna el total de copias que posee el usuario en su colección general para esa carta/variante."""
+        from MyQtApp.config import normalize_variant_name
         session = SessionLocal()
         try:
             q = session.query(UsuarioCarta).filter(
@@ -3283,9 +2137,9 @@ class BinderView(QWidget):
                 UsuarioCarta.carta_id == card_id,
             )
             if idioma:
-                rel = q.filter(func.coalesce(UsuarioCarta.idioma, "es") == idioma).first()
-                if rel:
-                    return max(1, int(getattr(rel, "cantidad", 1) or 1))
+                q = q.filter(func.coalesce(UsuarioCarta.idioma, "es") == idioma)
+            if variante:
+                q = q.filter(func.coalesce(UsuarioCarta.variante, "Normal") == normalize_variant_name(variante))
             rows = q.all()
             if rows:
                 return sum(max(1, int(getattr(r, "cantidad", 1) or 1)) for r in rows)
@@ -3293,16 +2147,22 @@ class BinderView(QWidget):
         finally:
             session.close()
 
-    def get_remaining_copies(self, card_id: str, idioma: str | None = None) -> int:
+    def get_remaining_copies(self, card_id: str, idioma: str | None = None, variante: str | None = None) -> int:
         """Retorna cuántas copias siguen disponibles para colocar considerando todos los binders."""
-        owned = self.get_owned_copies(card_id, idioma)
+        from MyQtApp.config import normalize_variant_name
+        owned = self.get_owned_copies(card_id, idioma, variante)
         if owned <= 0:
             return 0
         exact_used, no_lang_used = self.get_used_card_counts_across_all_binders()
-        if idioma:
+        if idioma and variante:
+            vnorm = normalize_variant_name(variante)
+            used = exact_used.get((card_id, idioma, vnorm), 0) + (
+                no_lang_used.get(card_id, 0) if vnorm == "Normal" else 0
+            )
+        elif idioma:
             used = exact_used.get((card_id, idioma), 0) + no_lang_used.get(card_id, 0)
         else:
-            used = sum(cnt for (cid, _), cnt in exact_used.items() if cid == card_id) + no_lang_used.get(card_id, 0)
+            used = sum(cnt for k, cnt in exact_used.items() if len(k) == 2 and k[0] == card_id) + no_lang_used.get(card_id, 0)
         return max(0, owned - used)
 
     def handle_drop(self, page_idx, slot_idx, card_id, source_slot=None, nombre_archivo=None, idioma=None, variante="Normal"):
@@ -3344,12 +2204,18 @@ class BinderView(QWidget):
             except Exception as e:
                 print(f"Error resolving source slot during move: {e}")
         else:
-            # Issue #24: Verificar límite compartido de copias disponibles en todos los binders
+            # Issue #24: Verificar límite compartido de copias disponibles por variante en todos los binders
+            from MyQtApp.config import normalize_variant_name
+            var_norm = normalize_variant_name(variante)
             same_as_target = False
             if existing_target is not None:
-                t_id, t_lang, _t_var = self._parse_card_entry(existing_target)
-                same_as_target = (t_id == card_id and (t_lang or "en") == idioma)
-            if not same_as_target and self.get_remaining_copies(card_id, idioma) <= 0:
+                t_id, t_lang, t_var = self._parse_card_entry(existing_target)
+                same_as_target = (
+                    t_id == card_id
+                    and (t_lang or "en") == idioma
+                    and normalize_variant_name(t_var) == var_norm
+                )
+            if not same_as_target and self.get_remaining_copies(card_id, idioma, var_norm) <= 0:
                 show_toast(
                     t("No te quedan copias disponibles de esta carta (ya están repartidas en tus binders)."),
                     "warning",
@@ -3374,16 +2240,7 @@ class BinderView(QWidget):
         if not hasattr(self, "page_minimap") or not self.page_minimap:
             return
         cards_dict = self._get_current_cards_dict(self.current_mode)
-        page_counts = {}
-        for key, val in cards_dict.items():
-            if not val:
-                continue
-            try:
-                p_str, _ = key.split("_", 1)
-                p_idx = int(p_str)
-                page_counts[p_idx] = page_counts.get(p_idx, 0) + 1
-            except Exception:
-                continue
+        page_counts = count_cards_by_page(cards_dict)
         cfg = BINDER_MODES.get(self.current_mode, BINDER_MODES["3x3"])
         slots_per_page = cfg["rows"] * cfg["cols"]
         self.page_minimap.refresh(

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import unicodedata
 from PyQt6.QtCore import Qt, QPointF, QRectF
 from PyQt6.QtGui import (
     QBrush,
@@ -17,257 +16,47 @@ from PyQt6.QtGui import (
     QRadialGradient,
 )
 
-from MyQtApp.ui.card_holo_masks import get_scaled_mask_qimage
+from MyQtApp.services.images.holo_profiles import (
+    HOLO_PROFILES,
+    normalize_text as _norm,
+    resolve_holo_profile,
+)
+from MyQtApp.ui.card_holo_masks import get_scaled_mask_qimage, ETCH_W, ETCH_H
+
+try:
+    import numpy as _np
+except Exception:
+    _np = None
+
+_ETCH_U = None
+_ETCH_V = None
+if _np is not None:
+    _ey, _ex = _np.mgrid[0:ETCH_H, 0:ETCH_W].astype(_np.float32)
+    _ETCH_U = _ex / float(ETCH_W)
+    _ETCH_V = _ey / float(ETCH_H)
+
+_ETCH_STRENGTH_BY_PROFILE: dict[str, float] = {
+    "special_illustration_rare": 0.84,
+    "full_art_etched": 0.78,
+    "vmax_kinetic": 0.74,
+    "rainbow_hyper": 0.78,
+    "gold_secret": 0.80,
+    "classic_gold_break": 0.68,
+    "vstar_aura": 0.64,
+    "shiny_radiant": 0.66,
+    "ace_spec": 0.68,
+    "prism_star": 0.62,
+    "amazing_rare": 0.60,
+    "pokeball_holo": 0.66,
+    "masterball_holo": 0.72,
+    "illustration_rare": 0.36,
+    "double_rare_ex_v": 0.34,
+    "reverse_holo": 0.32,
+}
 
 # Controla si las funciones de perfil reciben recorte mediante máscara externa
 _USING_EXTERNAL_FOIL_MASK: bool = False
 _HOLO_BUF_CACHE: dict[tuple[int, int], QImage] = {}
-
-# Catálogo oficial de perfiles visuales (21 perfiles distintos)
-HOLO_PROFILES: dict[str, dict[str, str]] = {
-    "matte_none": {
-        "profile": "matte_none",
-        "label": "Mate (Sin holo)",
-        "accent": "#94a3b8",
-    },
-    "reverse_holo": {
-        "profile": "reverse_holo",
-        "label": "Reverse Holo",
-        "accent": "#4ade80",
-    },
-    "rare_holo": {
-        "profile": "rare_holo",
-        "label": "Holo Clásico",
-        "accent": "#c084fc",
-    },
-    "double_rare_ex_v": {
-        "profile": "double_rare_ex_v",
-        "label": "Doble Haz EX/V/GX",
-        "accent": "#38bdf8",
-    },
-    "vmax_kinetic": {
-        "profile": "vmax_kinetic",
-        "label": "VMAX Relieve",
-        "accent": "#e879f9",
-    },
-    "vstar_aura": {
-        "profile": "vstar_aura",
-        "label": "Aura VSTAR",
-        "accent": "#fde047",
-    },
-    "full_art_etched": {
-        "profile": "full_art_etched",
-        "label": "Full Art Relieve",
-        "accent": "#fbbf24",
-    },
-    "illustration_rare": {
-        "profile": "illustration_rare",
-        "label": "Aurora Ilustración",
-        "accent": "#f9a8d4",
-    },
-    "special_illustration_rare": {
-        "profile": "special_illustration_rare",
-        "label": "SIR Prisma Relieve",
-        "accent": "#f59e0b",
-    },
-    "rainbow_hyper": {
-        "profile": "rainbow_hyper",
-        "label": "Arcoíris Hyper",
-        "accent": "#ec4899",
-    },
-    "gold_secret": {
-        "profile": "gold_secret",
-        "label": "Oro 24K Secreta",
-        "accent": "#fde047",
-    },
-    "shiny_radiant": {
-        "profile": "shiny_radiant",
-        "label": "Shiny Cristal",
-        "accent": "#67e8f9",
-    },
-    "ace_spec": {
-        "profile": "ace_spec",
-        "label": "ACE SPEC Neón",
-        "accent": "#f43f5e",
-    },
-    "prism_star": {
-        "profile": "prism_star",
-        "label": "Estrella Prisma",
-        "accent": "#22d3ee",
-    },
-    "amazing_rare": {
-        "profile": "amazing_rare",
-        "label": "Amazing Prisma",
-        "accent": "#c084fc",
-    },
-    "classic_gold_break": {
-        "profile": "classic_gold_break",
-        "label": "Oro Clásico / BREAK",
-        "accent": "#f59e0b",
-    },
-    "cosmo_holo": {
-        "profile": "cosmo_holo",
-        "label": "Cosmo Holo",
-        "accent": "#818cf8",
-    },
-    "pokeball_holo": {
-        "profile": "pokeball_holo",
-        "label": "Patrón Poké Ball",
-        "accent": "#f87171",
-    },
-    "masterball_holo": {
-        "profile": "masterball_holo",
-        "label": "Patrón Master Ball",
-        "accent": "#e879f9",
-    },
-    "cracked_ice": {
-        "profile": "cracked_ice",
-        "label": "Hielo Fracturado",
-        "accent": "#67e8f9",
-    },
-    "confetti_holo": {
-        "profile": "confetti_holo",
-        "label": "Confeti Holo",
-        "accent": "#f472b6",
-    },
-}
-
-_EXPLICIT_VARIANT_MAP: dict[str, str] = {
-    "masterball": "masterball_holo",
-    "master ball": "masterball_holo",
-    "masterball holo": "masterball_holo",
-    "master ball holo": "masterball_holo",
-    "pokeball": "pokeball_holo",
-    "poke ball": "pokeball_holo",
-    "pokeball holo": "pokeball_holo",
-    "poke ball holo": "pokeball_holo",
-    "cracked ice holo": "cracked_ice",
-    "cracked ice": "cracked_ice",
-    "confetti holo": "confetti_holo",
-    "confetti": "confetti_holo",
-    "cosmo holo": "cosmo_holo",
-    "cosmos holo": "cosmo_holo",
-    "cosmo": "cosmo_holo",
-    "full art": "full_art_etched",
-    "holografica reverse": "reverse_holo",
-    "reverse holo": "reverse_holo",
-    "reverse": "reverse_holo",
-}
-
-_RARITY_PROFILE_MAP: dict[str, str] = {
-    "rare rainbow": "rainbow_hyper",
-    "hyper rare": "gold_secret",
-    "rare secret": "gold_secret",
-    "mega hyper rare": "gold_secret",
-    "special illustration rare": "special_illustration_rare",
-    "illustration rare": "illustration_rare",
-    "rare ultra": "full_art_etched",
-    "ultra rare": "full_art_etched",
-    "rare shiny": "shiny_radiant",
-    "shiny rare": "shiny_radiant",
-    "rare shiny gx": "shiny_radiant",
-    "shiny ultra rare": "shiny_radiant",
-    "radiant rare": "shiny_radiant",
-    "rare shining": "shiny_radiant",
-    "ace spec rare": "ace_spec",
-    "rare ace": "ace_spec",
-    "rare prism star": "prism_star",
-    "amazing rare": "amazing_rare",
-    "rare break": "classic_gold_break",
-    "rare prime": "classic_gold_break",
-    "legend": "classic_gold_break",
-    "black white rare": "classic_gold_break",
-    "rare holo star": "cosmo_holo",
-    "rare holo vmax": "vmax_kinetic",
-    "mega_attack_rare": "vmax_kinetic",
-    "mega attack rare": "vmax_kinetic",
-    "rare holo vstar": "vstar_aura",
-    "double rare": "double_rare_ex_v",
-    "rare holo ex": "double_rare_ex_v",
-    "rare holo v": "double_rare_ex_v",
-    "rare holo gx": "double_rare_ex_v",
-    "rare holo lv.x": "double_rare_ex_v",
-    "rare holo lv x": "double_rare_ex_v",
-}
-
-_BASE_HOLO_RARITIES: set[str] = {
-    "rare holo",
-    "promo",
-    "classic collection",
-    "trainer gallery rare holo",
-}
-
-_ESPECIAL_PROFILE_MAP: dict[str, str] = {
-    "vmax": "vmax_kinetic",
-    "v-max": "vmax_kinetic",
-    "mega": "vmax_kinetic",
-    "v-union": "vmax_kinetic",
-    "v union": "vmax_kinetic",
-    "vstar": "vstar_aura",
-    "v-star": "vstar_aura",
-    "ex": "double_rare_ex_v",
-    "v": "double_rare_ex_v",
-    "gx": "double_rare_ex_v",
-    "level-up": "double_rare_ex_v",
-    "lv.x": "double_rare_ex_v",
-    "ace spec": "ace_spec",
-    "prism star": "prism_star",
-    "radiant": "shiny_radiant",
-    "break": "classic_gold_break",
-    "prime": "classic_gold_break",
-    "legend": "classic_gold_break",
-    "star": "cosmo_holo",
-    "tera": "double_rare_ex_v",
-}
-
-
-def _norm(value: str | None) -> str:
-    """Normaliza cadenas eliminando acentos y espacios sobrantes."""
-    if not value:
-        return ""
-    decomposed = unicodedata.normalize("NFKD", str(value).strip())
-    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
-    return " ".join(stripped.lower().split())
-
-
-def _profile_dict(profile_key: str) -> dict[str, str]:
-    """Devuelve una copia del diccionario descriptor para el perfil solicitado."""
-    return dict(HOLO_PROFILES.get(profile_key, HOLO_PROFILES["matte_none"]))
-
-
-def resolve_holo_profile(
-    rarity: str | None,
-    especial_type: str | None = None,
-    variante: str | None = None,
-    tag: str | None = None,
-) -> dict[str, str]:
-    """Resuelve el perfil holográfico 3D más fiel según variante, rareza, rule-box y tag."""
-    var_norm = _norm(variante)
-    if var_norm in _EXPLICIT_VARIANT_MAP:
-        return _profile_dict(_EXPLICIT_VARIANT_MAP[var_norm])
-
-    rarity_norm = _norm(rarity)
-    if rarity_norm in _RARITY_PROFILE_MAP:
-        return _profile_dict(_RARITY_PROFILE_MAP[rarity_norm])
-
-    esp_norm = _norm(especial_type)
-    if esp_norm in _ESPECIAL_PROFILE_MAP:
-        return _profile_dict(_ESPECIAL_PROFILE_MAP[esp_norm])
-
-    tag_tokens = {_norm(part) for part in str(tag or "").split(",") if part.strip()}
-    if rarity_norm == "promo":
-        if "prime" in tag_tokens:
-            return _profile_dict("classic_gold_break")
-        if "star" in tag_tokens:
-            return _profile_dict("cosmo_holo")
-
-    if rarity_norm in _BASE_HOLO_RARITIES:
-        return _profile_dict("rare_holo")
-
-    if var_norm in {"holo", "holografica"}:
-        return _profile_dict("rare_holo")
-
-    return _profile_dict("matte_none")
 
 
 # ---------------------------------------------------------------------------
@@ -1552,6 +1341,113 @@ def _paint_cardstock_sheen(
     painter.drawRect(rect)
 
 
+def _render_etch_relief_qimage(
+    etch_map: tuple | None,
+    nx: float,
+    ny: float,
+    tilt: float,
+    profile_key: str,
+) -> QImage | None:
+    """
+    Evalúa en NumPy (<1 ms a 180x252) el sombreado especular anisotrópico + difracción
+    iridiscente sobre los surcos de relieve grabados (etch_nx, etch_ny, etch_ridge).
+    """
+    if _np is None or etch_map is None or _ETCH_U is None or _ETCH_V is None:
+        return None
+    strength = _ETCH_STRENGTH_BY_PROFILE.get(profile_key, 0.0)
+    if strength <= 0.0:
+        return None
+
+    e_nx, e_ny, e_ridge = etch_map
+    # Vector de luz direccional derivado de la inclinación 3D actual
+    lx = nx * 1.18 + 0.24
+    ly = ny * 1.18 - 0.28
+    lnorm = math.hypot(lx, ly) + 1e-5
+    lx /= lnorm
+    ly /= lnorm
+
+    dot = e_nx * lx + e_ny * ly
+    spec = _np.maximum(0.0, dot)
+    spec_sharp = spec * spec
+    eff = (0.30 + 0.70 * tilt) * strength
+
+    # Intensidad de brillo en las crestas grabadas
+    intensity = _np.clip((spec * 0.58 + spec_sharp * 0.85) * (0.42 + 0.58 * e_ridge) * eff, 0.0, 1.0)
+
+    if profile_key in ("gold_secret", "classic_gold_break"):
+        r = _np.clip(0.98 + 0.02 * spec_sharp, 0.0, 1.0)
+        g = _np.clip(0.78 + 0.18 * spec_sharp, 0.0, 1.0)
+        b = _np.clip(0.28 + 0.42 * spec_sharp, 0.0, 1.0)
+    elif profile_key == "ace_spec":
+        phase = dot * 3.8 + (_ETCH_U - _ETCH_V) * 4.0 + nx * 5.0
+        mix = 0.5 + 0.5 * _np.sin(phase)
+        r = _np.clip(0.95 - 0.25 * mix + 0.25 * spec_sharp, 0.0, 1.0)
+        g = _np.clip(0.24 + 0.52 * mix + 0.30 * spec_sharp, 0.0, 1.0)
+        b = _np.clip(0.72 + 0.24 * mix + 0.20 * spec_sharp, 0.0, 1.0)
+    elif profile_key == "masterball_holo":
+        phase = dot * 3.5 + (_ETCH_U + _ETCH_V) * 4.2 + nx * 4.8
+        mix = 0.5 + 0.5 * _np.sin(phase)
+        r = _np.clip(0.74 + 0.22 * mix + 0.22 * spec_sharp, 0.0, 1.0)
+        g = _np.clip(0.42 + 0.36 * mix + 0.35 * spec_sharp, 0.0, 1.0)
+        b = _np.clip(0.96 + 0.04 * spec_sharp, 0.0, 1.0)
+    elif profile_key == "pokeball_holo":
+        phase = dot * 3.0 + (_ETCH_U + _ETCH_V) * 3.6 + nx * 4.0
+        mix = 0.5 + 0.5 * _np.sin(phase)
+        r = _np.clip(0.86 + 0.14 * mix, 0.0, 1.0)
+        g = _np.clip(0.88 + 0.12 * spec_sharp, 0.0, 1.0)
+        b = _np.clip(0.94 + 0.06 * (1.0 - mix), 0.0, 1.0)
+    else:
+        # Difracción arcoíris prismática dependiente del ángulo de cada surco
+        phase = dot * 4.2 + (_ETCH_U + _ETCH_V) * 5.2 + nx * 6.8 - ny * 5.4
+        r = 0.60 + 0.40 * _np.sin(phase)
+        g = 0.60 + 0.40 * _np.sin(phase + 2.0944)
+        b = 0.60 + 0.40 * _np.sin(phase + 4.1888)
+        # Blanco especular puro en los picos de luz directa
+        w_boost = spec_sharp * 0.48
+        r = _np.clip(r + w_boost, 0.0, 1.0)
+        g = _np.clip(g + w_boost, 0.0, 1.0)
+        b = _np.clip(b + w_boost, 0.0, 1.0)
+
+    # Empaquetar en Format_ARGB32_Premultiplied (little-endian: B, G, R, A)
+    a_f = _np.clip(intensity * 235.0, 0.0, 255.0)
+    h, w = e_nx.shape
+    bgra = _np.empty((h, w, 4), dtype=_np.uint8)
+    bgra[:, :, 0] = (b * a_f).astype(_np.uint8)
+    bgra[:, :, 1] = (g * a_f).astype(_np.uint8)
+    bgra[:, :, 2] = (r * a_f).astype(_np.uint8)
+    bgra[:, :, 3] = a_f.astype(_np.uint8)
+    return QImage(bgra.data, w, h, w * 4, QImage.Format.Format_ARGB32_Premultiplied).copy()
+
+
+def _paint_glare_tilt_overlay(
+    painter: QPainter,
+    clip_path: QPainterPath,
+    rect: QRectF,
+    nx: float,
+    ny: float,
+    tilt: float,
+    subtle: bool = False,
+):
+    """Brillo especular radial en modo Overlay (inspirado en .glare-tilt) que sigue el ángulo 3D."""
+    cx, cy, cw, ch = rect.x(), rect.y(), rect.width(), rect.height()
+    gx = cx + (0.5 + 0.44 * nx) * cw
+    gy = cy + (0.5 + 0.44 * ny) * ch
+    factor = (0.35 if subtle else 1.0) * (0.30 + 0.70 * tilt)
+
+    glare = QRadialGradient(gx, gy, max(cw, ch) * 0.72)
+    glare.setColorAt(0.0, QColor(255, 255, 255, min(145, int(118 * factor))))
+    glare.setColorAt(0.35, QColor(255, 255, 255, min(90, int(58 * factor))))
+    glare.setColorAt(0.68, QColor(255, 255, 255, min(40, int(18 * factor))))
+    glare.setColorAt(1.0, QColor(255, 255, 255, 0))
+
+    painter.setClipPath(clip_path)
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Overlay)
+    painter.setOpacity(1.0)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(glare)
+    painter.drawRect(rect)
+
+
 def paint_card_holo_effect(
     painter: QPainter,
     clip_path: QPainterPath,
@@ -1560,8 +1456,9 @@ def paint_card_holo_effect(
     rot_y: float,
     profile_info: dict | str | None,
     foil_mask: QImage | None = None,
+    etch_map: tuple | None = None,
 ):
-    """Pinta el efecto holográfico selectivo sobre la carta usando QPainter puro a 60 FPS."""
+    """Pinta el efecto holográfico selectivo + relieve físico grabado (etch) a 60 FPS."""
     global _USING_EXTERNAL_FOIL_MASK
     if rect.width() <= 1.0 or rect.height() <= 1.0:
         return
@@ -1585,6 +1482,7 @@ def paint_card_holo_effect(
         painter.save()
         try:
             paint_fn(painter, clip_path, rect, nx, ny, tilt)
+            _paint_glare_tilt_overlay(painter, clip_path, rect, nx, ny, tilt, subtle=(profile_key == "matte_none"))
         finally:
             painter.restore()
         return
@@ -1596,12 +1494,19 @@ def paint_card_holo_effect(
     local_clip = QPainterPath()
     local_clip.addRoundedRect(local_rect, 14.0, 14.0)
 
+    etch_qimg = _render_etch_relief_qimage(etch_map, nx, ny, tilt, profile_key)
+
     bp = QPainter(buf)
     bp.setRenderHint(QPainter.RenderHint.Antialiasing)
     bp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
     _USING_EXTERNAL_FOIL_MASK = True
     try:
         paint_fn(bp, local_clip, local_rect, nx, ny, tilt)
+        if etch_qimg is not None and not etch_qimg.isNull():
+            bp.setClipPath(local_clip)
+            bp.setCompositionMode(QPainter.CompositionMode.CompositionMode_Screen)
+            bp.setOpacity(0.95)
+            bp.drawImage(local_rect, etch_qimg)
         scaled_mask = get_scaled_mask_qimage(foil_mask, bw, bh)
         bp.setClipping(False)
         bp.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
@@ -1613,17 +1518,18 @@ def paint_card_holo_effect(
     painter.save()
     try:
         painter.setClipPath(clip_path)
-        # 1. Tinte iridiscente sutil (hace visibles los destellos sobre fondos blancos puros)
+        # 1. Tinte iridiscente sutil (hace visibles los destellos y surcos sobre fondos blancos)
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-        painter.setOpacity(0.28)
+        painter.setOpacity(0.30)
         painter.drawImage(rect, buf)
 
-        # 2. Haz especular luminoso en zonas no enmascaradas (cero sangrado en zonas mate)
+        # 2. Haz especular luminoso + micro-relieve grabado en zonas no enmascaradas
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Screen)
-        painter.setOpacity(0.92)
+        painter.setOpacity(0.94)
         painter.drawImage(rect, buf)
 
-        # 3. Reflejo difuso físico muy suave sobre el cartón inclinado
+        # 3. Glare radial en modo Overlay (estilo .glare-tilt) + reflejo difuso del cartón
+        _paint_glare_tilt_overlay(painter, clip_path, rect, nx, ny, tilt, subtle=False)
         _paint_cardstock_sheen(painter, clip_path, rect, nx, ny, tilt)
     finally:
         painter.restore()

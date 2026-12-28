@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "pokebinder_core"
+version = "0.1.0"
+description = "Motor nativo en Rust (PyO3 + Rayon) para máscaras holográficas, relieve físico, escaneo de imágenes y búsqueda en PokeBinderInventory."
+requires-python = ">=3.11"
+
+[tool.maturin]
+features = ["pyo3/extension-module"]
+module-name = "pokebinder_core"

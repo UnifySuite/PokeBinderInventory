@@ -330,19 +330,10 @@ class LoginWindow(QWidget):
         self.load_profiles()
 
     def mostrar_mensaje(self, titulo, mensaje, tipo="info"):
-        msg_box = QMessageBox(self)
-        msg_box.setWindowTitle(titulo)
-        msg_box.setText(mensaje)
-
-        if tipo == "info":
-            msg_box.setIcon(QMessageBox.Icon.Information)
-        elif tipo == "warning":
-            msg_box.setIcon(QMessageBox.Icon.Warning)
-        elif tipo == "error":
-            msg_box.setIcon(QMessageBox.Icon.Critical)
-
-        msg_box.setStandardButtons(QMessageBox.StandardButton.Ok)
-        msg_box.exec()
+        from MyQtApp.ui.alerts import PokeAlertDialog
+        kind = "error" if tipo == "error" else ("warning" if tipo == "warning" else "info")
+        dlg = PokeAlertDialog(title=titulo, text=mensaje, kind=kind, parent=self)
+        dlg.exec()
 
     def handle_login(self):
         username = self.input_username.text().strip()

@@ -576,6 +576,7 @@ class CardZoomOverlay(QWidget):
             self._preview_buttons[key] = pbtn
         self.variant_bar.adjustSize()
         self._refresh_preview_pills_style()
+        self.variant_bar.hide()
 
         self.lbl_loading = QLabel("⏳ Cargando carta en HD...", self)
         self.lbl_loading.setStyleSheet("""
@@ -624,26 +625,22 @@ class CardZoomOverlay(QWidget):
         return super().eventFilter(obj, event)
 
     def _compute_zoom_layout(self) -> QRect:
-        """Calcula tamaño responsivo grande para la carta 3D y posiciona las barras flotantes."""
-        self.variant_bar.adjustSize()
+        """Calcula tamaño responsivo grande para la carta 3D y posiciona la barra de controles."""
         self.controls_widget.adjustSize()
 
-        vb_w = min(max(200, self.width() - 20), self.variant_bar.sizeHint().width())
-        vb_h = self.variant_bar.sizeHint().height()
         ctrl_w = min(max(200, self.width() - 20), self.controls_widget.sizeHint().width())
         ctrl_h = self.controls_widget.sizeHint().height()
 
-        gap_card_to_vb = 12
-        gap_vb_to_ctrl = 8
+        gap_card_to_ctrl = 14
         top_margin = 18
         bottom_margin = 14
-        bars_block_h = gap_card_to_vb + vb_h + gap_vb_to_ctrl + ctrl_h
+        bars_block_h = gap_card_to_ctrl + ctrl_h
 
         avail_h = max(260, self.height() - bars_block_h - top_margin - bottom_margin)
         avail_w = max(200, self.width() - 96)
 
         card_ratio = 2.5 / 3.5
-        max_h = min(int(avail_h * 0.96), 920)
+        max_h = min(int(avail_h * 0.96), 940)
         max_w = int(round(max_h * card_ratio))
         if max_w > avail_w:
             max_w = int(avail_w)
@@ -663,15 +660,12 @@ class CardZoomOverlay(QWidget):
 
         target_rect = QRect(visual_card_left - pad, visual_card_top - pad, total_w, total_h)
 
-        vb_y = visual_card_top + max_h + gap_card_to_vb
-        ctrl_y = vb_y + vb_h + gap_vb_to_ctrl
+        ctrl_y = visual_card_top + max_h + gap_card_to_ctrl
         if ctrl_y + ctrl_h > self.height() - bottom_margin:
             ctrl_y = self.height() - ctrl_h - bottom_margin
-            vb_y = max(top_margin, ctrl_y - vb_h - gap_vb_to_ctrl)
 
-        self.variant_bar.setGeometry((self.width() - vb_w) // 2, vb_y, vb_w, vb_h)
+        self.variant_bar.hide()
         self.controls_widget.setGeometry((self.width() - ctrl_w) // 2, ctrl_y, ctrl_w, ctrl_h)
-        self.variant_bar.raise_()
         self.controls_widget.raise_()
 
         if hasattr(self, "lbl_loading") and self.lbl_loading:
@@ -1057,7 +1051,7 @@ class CardZoomOverlay(QWidget):
         if (
             self.card_3d.geometry().contains(event.pos())
             or self.controls_widget.geometry().contains(event.pos())
-            or self.variant_bar.geometry().contains(event.pos())
+            or (self.variant_bar.isVisible() and self.variant_bar.geometry().contains(event.pos()))
         ):
             return
         self.close_zoom()

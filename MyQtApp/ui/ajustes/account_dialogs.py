@@ -235,15 +235,39 @@ class EditUsernameDialog(QDialog):
                 QMessageBox.warning(self, "Error", t("Ya existe una cuenta con ese nombre de usuario."))
                 return
 
-            # Actualizar nombre en cascada para Mazo y usuario_carta
-            from ..models import UsuarioCarta, Mazo
+            # Actualizar nombre en cascada para UsuarioCarta, Categoria, Mazo y binder_data.json
+            from MyQtApp.models import UsuarioCarta, Categoria, Mazo
             db.query(UsuarioCarta).filter(UsuarioCarta.usuario_nombre == self.old_username).update({"usuario_nombre": new_name})
+            db.query(Categoria).filter(Categoria.usuario_nombre == self.old_username).update({"usuario_nombre": new_name})
             db.query(Mazo).filter(Mazo.usuario_nombre == self.old_username).update({"usuario_nombre": new_name})
 
             user.nombre = new_name
             db.commit()
+
+            # Migrar carpetas/binders en binder_data.json al nuevo nombre de usuario
+            try:
+                import json
+                from MyQtApp.config import BINDER_DATA_FILE
+                from MyQtApp.services.binder_store import save_binder_file
+
+                if os.path.exists(BINDER_DATA_FILE):
+                    with open(BINDER_DATA_FILE, "r", encoding="utf-8") as bf:
+                        bdata = json.load(bf)
+                    if isinstance(bdata, dict) and self.old_username in bdata:
+                        old_entry = bdata.pop(self.old_username)
+                        if new_name in bdata and isinstance(bdata[new_name], dict) and isinstance(old_entry, dict):
+                            old_folders = old_entry.get("folders", {})
+                            if isinstance(old_folders, dict):
+                                bdata[new_name].setdefault("folders", {}).update(old_folders)
+                        else:
+                            bdata[new_name] = old_entry
+                        save_binder_file(BINDER_DATA_FILE, bdata)
+            except Exception as b_err:
+                print(f"Aviso migrando binder_data.json al renombrar usuario: {b_err}")
+
             self.new_username = new_name
-            QMessageBox.information(self, t("Éxito"), t("Nombre de usuario actualizado con éxito."))
+            from MyQtApp.ui.toast import show_toast
+            show_toast(t("Nombre de usuario actualizado con éxito."), "success", 2600)
             self.accept()
         except Exception as e:
             db.rollback()
@@ -455,12 +479,13 @@ class DeleteAccountDialog(QDialog):
                 return
 
             # Proceder con la eliminación del usuario y dependencias
-            from ..models import UsuarioCarta, Mazo, MazoCarta
+            from MyQtApp.models import UsuarioCarta, Categoria, Mazo, MazoCarta
             # Eliminar cartas en mazos del usuario
             mazos = db.query(Mazo).filter(Mazo.usuario_nombre == self.username).all()
             for m in mazos:
                 db.query(MazoCarta).filter(MazoCarta.mazo_id == m.id).delete()
             db.query(Mazo).filter(Mazo.usuario_nombre == self.username).delete()
+            db.query(Categoria).filter(Categoria.usuario_nombre == self.username).delete()
             db.query(UsuarioCarta).filter(UsuarioCarta.usuario_nombre == self.username).delete()
             db.delete(user)
             db.commit()

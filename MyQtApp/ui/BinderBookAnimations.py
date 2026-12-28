@@ -415,9 +415,15 @@ def _draw_quad_pixmap(
         return
 
     painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
     painter.setTransform(transform, True)
-    painter.drawPixmap(src_rect, pixmap, src_rect)
+    # Solape horizontal mínimo (0.6 px) para eliminar grietas sub-píxel entre franjas contiguas
+    pw = float(pixmap.width())
+    x0 = max(0.0, src_rect.left() - 0.6)
+    x1 = min(pw, src_rect.right() + 0.6)
+    padded_src = QRectF(x0, src_rect.top(), max(0.5, x1 - x0), src_rect.height())
+    painter.drawPixmap(padded_src, pixmap, padded_src)
     painter.restore()
 
 
@@ -444,6 +450,7 @@ class PageFlipAnimationOverlay(QWidget):
         direction: int,
         design: str = "Charizard Fuego",
         color: str = "auto",
+        interior_color: str | None = None,
     ):
         super().__init__(parent)
         self.setGeometry(parent.rect())
@@ -458,6 +465,7 @@ class PageFlipAnimationOverlay(QWidget):
         self.right_page_rect = QRectF(right_page_rect)
         self.direction = 1 if direction >= 0 else -1
         self.base_color, self.spine_color, self.accent_color = resolve_binder_palette(design, color)
+        self.interior_color = interior_color
 
         self._progress = 0.0
         self._anim = None
@@ -535,6 +543,7 @@ class PageFlipAnimationOverlay(QWidget):
             self.spine_color,
             self.accent_color,
             draw_rings=False,
+            interior_color=self.interior_color,
         )
 
         # 2. Páginas estáticas inferiores
@@ -712,7 +721,9 @@ class PageFlipAnimationOverlay(QWidget):
                 QPointF(x1, bot_ys[i + 1]),
                 QPointF(x0, bot_ys[i]),
             ])
-            # Sombreado de curvatura
+            # Sombreado de curvatura y reflejo especular sin antialiasing en costuras internas
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
             shade = abs(math.sin(phi)) * 0.34
             if shade > 0.02:
                 painter.setPen(Qt.PenStyle.NoPen)
@@ -725,6 +736,7 @@ class PageFlipAnimationOverlay(QWidget):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor(255, 255, 255, int(glare * 62)))
                 painter.drawPolygon(quad)
+            painter.restore()
 
         # 5. Anillas cromadas centrales encima de todo para que la página gire alrededor de ellas
         inner_board = self.board_rect.adjusted(18, 13, -18, -17)

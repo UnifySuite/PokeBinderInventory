@@ -276,9 +276,10 @@ def main():
     app.setApplicationName("PokeBinder")
     app.setApplicationDisplayName("PokeBinder")
 
-    # Instalar alertas y sonidos propios de PokeBinder (elimina el pitido nativo de Windows)
-    from MyQtApp.ui.alerts import install_custom_alerts
+    # Instalar alertas, sonidos y colores personalizados persistentes de PokeBinder
+    from MyQtApp.ui.alerts import install_custom_alerts, install_persistent_color_dialog
     install_custom_alerts()
+    install_persistent_color_dialog()
 
     # Inicializar Base de datos (con autorrecuperación si SQLite sufrió daño previo)
     initialize_database()

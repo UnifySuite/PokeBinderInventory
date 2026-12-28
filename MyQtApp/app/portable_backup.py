@@ -548,6 +548,11 @@ def import_user_backup_zip(target_usuario: str, zip_path: str) -> dict:
         if isinstance(settings_payload, dict) and settings_payload:
             merged = {**load_settings(), **settings_payload}
             save_settings(merged)
+            try:
+                from MyQtApp.ui.alerts import sync_custom_colors_to_dialog
+                sync_custom_colors_to_dialog()
+            except Exception:
+                pass
 
         # Refrescar en vivo cualquier ventana principal activa si hay instancia Qt corriendo
         try:

@@ -284,18 +284,66 @@ class MainWindow(QWidget):
         bottom_layout.addWidget(view_buttons, 0, Qt.AlignmentFlag.AlignLeft)
         bottom_layout.addItem(QSpacerItem(10, 10, QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum))
 
-        # Botones contextuales en la barra inferior (Agregar / Guardar / Eliminar / Vaciar)
+        # Botones contextuales en la barra inferior (Agregar / Guardar / Asignar / Quitar / Eliminar / Vaciar)
         self.btn_agregar = BotonConSonido(t("Agregar"))
         self.btn_guardar_cantidades = BotonConSonido(t("Guardar"))
+        self.btn_asignar_col = BotonConSonido(t("Asignar"))
+        self.btn_quitar_col = BotonConSonido(t("Quitar"))
         self.btn_eliminar = BotonConSonido(t("Eliminar"))
         self.btn_vaciar = BotonConSonido(t("Vaciar"))
 
-        for btn in (self.btn_agregar, self.btn_guardar_cantidades, self.btn_eliminar, self.btn_vaciar):
+        for btn in (
+            self.btn_agregar,
+            self.btn_guardar_cantidades,
+            self.btn_asignar_col,
+            self.btn_quitar_col,
+            self.btn_eliminar,
+            self.btn_vaciar,
+        ):
             btn.setFixedHeight(40)
-            btn.setMinimumWidth(150)
+            btn.setMinimumWidth(140)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setProperty("class", "ActionSecondary")
             bottom_layout.addWidget(btn, 0, Qt.AlignmentFlag.AlignRight)
+
+        self.btn_asignar_col.setStyleSheet("""
+            QPushButton {
+                background-color: #93c5fd;
+                color: #1e3a5f;
+                border: 2px solid #60a5fa;
+                border-radius: 12px;
+                font-weight: 700;
+                padding: 4px 18px;
+            }
+            QPushButton:hover {
+                background-color: #60a5fa;
+                color: #ffffff;
+                border-color: #3b82f6;
+            }
+            QPushButton:pressed {
+                background-color: #3b82f6;
+                color: #ffffff;
+            }
+        """)
+        self.btn_quitar_col.setStyleSheet("""
+            QPushButton {
+                background-color: #fdba74;
+                color: #7c2d12;
+                border: 2px solid #fb923c;
+                border-radius: 12px;
+                font-weight: 700;
+                padding: 4px 18px;
+            }
+            QPushButton:hover {
+                background-color: #fb923c;
+                color: #ffffff;
+                border-color: #f97316;
+            }
+            QPushButton:pressed {
+                background-color: #f97316;
+                color: #ffffff;
+            }
+        """)
 
         self.btn_guardar_cantidades.setStyleSheet("""
             QPushButton {
@@ -330,6 +378,8 @@ class MainWindow(QWidget):
         self.btn_salir.clicked.connect(self.confirmar_salir)
         self.btn_agregar.clicked.connect(self.agregar_cartas)
         self.btn_guardar_cantidades.clicked.connect(self.guardar_cantidades_coleccion)
+        self.btn_asignar_col.clicked.connect(lambda: self.paginas.widget(2).asignar_cartas_a_coleccion())
+        self.btn_quitar_col.clicked.connect(lambda: self.paginas.widget(2).quitar_cartas_de_coleccion())
         self.btn_eliminar.clicked.connect(self.eliminar_cartas)
         self.btn_vaciar.clicked.connect(self.vaciar_binder)
         inv_view = self.paginas.widget(2)
@@ -557,6 +607,64 @@ class MainWindow(QWidget):
         if self.window():
             self.window().setWindowTitle(title_str)
 
+        # Propagar el nuevo nombre de usuario a todas las vistas vivas y refrescar sus consultas
+        binder = self.paginas.widget(1)
+        if binder is not None:
+            if hasattr(binder, "usuario"):
+                binder.usuario = new_username
+            inv_sb = getattr(binder, "inventory", None)
+            if inv_sb is not None and hasattr(inv_sb, "usuario"):
+                inv_sb.usuario = new_username
+            for fn_name in ("load_binder_data", "render_folders_grid", "refresh_inventory"):
+                fn = getattr(binder, fn_name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception as e:
+                        print(f"Error refrescando binder.{fn_name} tras cambio de usuario: {e}")
+
+        inventario = self.paginas.widget(2)
+        if inventario is not None:
+            if hasattr(inventario, "nombre_usuario"):
+                inventario.nombre_usuario = new_username
+            if hasattr(inventario, "usuario"):
+                inventario.usuario = new_username
+            inventario.carpeta_activa = None
+            for fn_name in (
+                "cargar_categorias_combo",
+                "cargar_filtros",
+                "reset_page_and_actualizar",
+                "actualizar_valor_total",
+            ):
+                fn = getattr(inventario, fn_name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception as e:
+                        print(f"Error refrescando inventario.{fn_name} tras cambio de usuario: {e}")
+
+        mazos = self.paginas.widget(3)
+        if mazos is not None:
+            if hasattr(mazos, "usuario"):
+                mazos.usuario = new_username
+            for fn_name in ("cargar_mazos", "cargar_coleccion_navegador"):
+                fn = getattr(mazos, fn_name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception as e:
+                        print(f"Error refrescando mazos.{fn_name} tras cambio de usuario: {e}")
+
+        print_view = self.paginas.widget(4)
+        if print_view is not None:
+            if hasattr(print_view, "usuario"):
+                print_view.usuario = new_username
+            if hasattr(print_view, "refrescar_mazos_combo"):
+                try:
+                    print_view.refrescar_mazos_combo()
+                except Exception as e:
+                    print(f"Error refrescando print_view tras cambio de usuario: {e}")
+
     def cambiar_cuenta(self):
         self._cancel_section_transition()
         for i in range(self.paginas.count()):
@@ -632,6 +740,10 @@ class MainWindow(QWidget):
             )
             if hasattr(self, "btn_guardar_cantidades"):
                 self.btn_guardar_cantidades.setVisible(indice == 2 and has_qty_changes)
+            if hasattr(self, "btn_asignar_col"):
+                self.btn_asignar_col.setVisible(indice == 2)
+            if hasattr(self, "btn_quitar_col"):
+                self.btn_quitar_col.setVisible(indice == 2)
             self.btn_eliminar.setVisible(indice == 2)
             
             # El botón vaciar solo debe aparecer dentro de una carpeta del binder

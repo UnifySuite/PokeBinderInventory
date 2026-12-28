@@ -511,51 +511,66 @@ class BinderSlot(QLabel):
             }
         """)
 
-        grid_container = QWidget(menu)
-        grid_container.setStyleSheet("background: transparent;")
-        grid = QGridLayout(grid_container)
-        grid.setContentsMargins(6, 4, 6, 4)
-        grid.setSpacing(6)
+        from MyQtApp.config import load_settings
+        saved_custom = load_settings().get("custom_colors", [])
+        custom_hexes = [
+            hx for hx in (saved_custom if isinstance(saved_custom, list) else [])
+            if isinstance(hx, str) and QColor(hx).isValid()
+        ]
 
-        active_hex = QColor(self.sleeve_color).name().lower() if self.sleeve_color else None
-        for idx, (color_name, hex_code) in enumerate(SLEEVE_COLOR_PRESETS):
-            btn = QPushButton(grid_container)
-            btn.setFixedSize(24, 24)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setToolTip(color_name)
-            c = QColor(hex_code)
-            luma = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
-            is_curr = bool(active_hex and active_hex == c.name().lower())
-            if is_curr:
-                btn.setText("✓")
-            txt_col = "#0f172a" if luma > 160 else "#ffffff"
-            bd_col = "#38bdf8" if is_curr else ("rgba(15,23,42,0.45)" if luma > 160 else "rgba(255,255,255,0.45)")
-            bd_w = "2.5px" if is_curr else "1.5px"
-            btn.setStyleSheet(f"""
-                QPushButton {{
-                    background-color: {hex_code};
-                    color: {txt_col};
-                    font-weight: 800;
-                    font-size: 11px;
-                    border: {bd_w} solid {bd_col};
-                    border-radius: 12px;
-                }}
-                QPushButton:hover {{
-                    border: 2.5px solid #ffffff;
-                }}
-            """)
+        if custom_hexes:
+            grid_container = QWidget(menu)
+            grid_container.setStyleSheet("background: transparent;")
+            grid = QGridLayout(grid_container)
+            grid.setContentsMargins(6, 4, 6, 4)
+            grid.setSpacing(6)
 
-            def _pick(_checked=False, hx=hex_code):
-                menu.close()
-                self._set_sleeve_color(hx)
+            active_hex = QColor(self.sleeve_color).name().lower() if self.sleeve_color else None
+            for idx, hex_code in enumerate(custom_hexes):
+                btn = QPushButton(grid_container)
+                btn.setFixedSize(24, 24)
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                c = QColor(hex_code)
+                btn.setToolTip(c.name().upper())
+                luma = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+                is_curr = bool(active_hex and active_hex == c.name().lower())
+                if is_curr:
+                    btn.setText("✓")
+                txt_col = "#0f172a" if luma > 160 else "#ffffff"
+                bd_col = "#38bdf8" if is_curr else ("rgba(15,23,42,0.45)" if luma > 160 else "rgba(255,255,255,0.45)")
+                bd_w = "2.5px" if is_curr else "1.5px"
+                btn.setStyleSheet(f"""
+                    QPushButton {{
+                        background-color: {hex_code};
+                        color: {txt_col};
+                        font-weight: 800;
+                        font-size: 11px;
+                        border: {bd_w} solid {bd_col};
+                        border-radius: 12px;
+                    }}
+                    QPushButton:hover {{
+                        border: 2.5px solid #ffffff;
+                    }}
+                """)
 
-            btn.clicked.connect(_pick)
-            grid.addWidget(btn, idx // 4, idx % 4)
+                def _pick(_checked=False, hx=hex_code):
+                    menu.close()
+                    self._set_sleeve_color(hx)
 
-        w_act = QWidgetAction(menu)
-        w_act.setDefaultWidget(grid_container)
-        menu.addAction(w_act)
-        menu.addSeparator()
+                btn.clicked.connect(_pick)
+                grid.addWidget(btn, idx // 4, idx % 4)
+
+            w_act = QWidgetAction(menu)
+            w_act.setDefaultWidget(grid_container)
+            menu.addAction(w_act)
+            menu.addSeparator()
+        else:
+            empty_lbl = QLabel(t("Sin colores personalizados"), menu)
+            empty_lbl.setStyleSheet("color: #94a3b8; font-size: 11px; padding: 4px 10px; background: transparent;")
+            w_empty = QWidgetAction(menu)
+            w_empty.setDefaultWidget(empty_lbl)
+            menu.addAction(w_empty)
+            menu.addSeparator()
 
         act_more = QAction(t("Más colores..."), menu)
 

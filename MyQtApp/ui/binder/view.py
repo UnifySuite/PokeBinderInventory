@@ -13,7 +13,7 @@ from PyQt6.QtCore import (
     QPropertyAnimation, QRectF, QTimer, pyqtSignal,
 )
 from PyQt6.QtGui import (
-    QShortcut, QKeySequence,
+    QPixmap, QShortcut, QKeySequence,
 )
 from sqlalchemy import func
 
@@ -1743,6 +1743,14 @@ class BinderView(QWidget):
         else:
             self.flip_page_transition(new_spread, direction, new_left, new_right)
 
+    @staticmethod
+    def _grab_page_transparent(widget: QWidget) -> QPixmap:
+        """Captura una página del binder sobre un QPixmap transparente sin fondo opaco alrededor."""
+        pix = QPixmap(widget.size())
+        pix.fill(Qt.GlobalColor.transparent)
+        widget.render(pix, flags=QWidget.RenderFlag.DrawChildren)
+        return pix
+
     def _capture_spread_geometries(self, spread_widget, left_w, right_w):
         """Retorna (board_rect, left_rect, right_rect) mapeados a self.spread_stack."""
         board_local = spread_widget.get_board_rect()
@@ -1778,9 +1786,9 @@ class BinderView(QWidget):
                 pass
             self._active_flip_overlay = None
 
-        # Capturar las 2 páginas actuales
-        old_left_pix = self.page_left.grab()
-        old_right_pix = self.page_right.grab()
+        # Capturar las 2 páginas actuales con fondo transparente
+        old_left_pix = self._grab_page_transparent(self.page_left)
+        old_right_pix = self._grab_page_transparent(self.page_right)
         board_rect, left_rect, right_rect = self._capture_spread_geometries(
             current_spread, self.page_left, self.page_right
         )
@@ -1789,8 +1797,8 @@ class BinderView(QWidget):
         self.spread_stack.addWidget(new_spread)
         new_spread.setGeometry(current_spread.geometry())
         new_spread.layout().activate()
-        new_left_pix = new_left.grab()
-        new_right_pix = new_right.grab()
+        new_left_pix = self._grab_page_transparent(new_left)
+        new_right_pix = self._grab_page_transparent(new_right)
 
         # Cambiar el widget subyacente de inmediato; el overlay 3D cubre la transición sin parpadeo
         self.spread_stack.setCurrentWidget(new_spread)
@@ -1803,6 +1811,7 @@ class BinderView(QWidget):
         self.btn_next.setEnabled(False)
 
         _, design, color, _ = self._get_current_folder_theme()
+        _custom_img, interior_color, _locked = self._get_current_folder_extra()
         overlay = PageFlipAnimationOverlay(
             parent=self.spread_stack,
             old_left_pix=old_left_pix,
@@ -1815,6 +1824,7 @@ class BinderView(QWidget):
             direction=direction,
             design=design,
             color=color,
+            interior_color=interior_color,
         )
         self._active_flip_overlay = overlay
 
@@ -1848,8 +1858,8 @@ class BinderView(QWidget):
         target_spread_index = self.current_spread_index + direction
         new_spread, new_left, new_right = self.create_spread_widget(target_spread_index)
 
-        old_left_pix = self.page_left.grab()
-        old_right_pix = self.page_right.grab()
+        old_left_pix = self._grab_page_transparent(self.page_left)
+        old_right_pix = self._grab_page_transparent(self.page_right)
         board_rect, left_rect, right_rect = self._capture_spread_geometries(
             current_spread, self.page_left, self.page_right
         )
@@ -1857,10 +1867,11 @@ class BinderView(QWidget):
         # Maquetar offscreen para capturar el pliego destino
         new_spread.setGeometry(current_spread.geometry())
         new_spread.layout().activate()
-        new_left_pix = new_left.grab()
-        new_right_pix = new_right.grab()
+        new_left_pix = self._grab_page_transparent(new_left)
+        new_right_pix = self._grab_page_transparent(new_right)
 
         _, design, color, _ = self._get_current_folder_theme()
+        _custom_img, interior_color, _locked = self._get_current_folder_extra()
         overlay = PageFlipAnimationOverlay(
             parent=self.spread_stack,
             old_left_pix=old_left_pix,
@@ -1873,6 +1884,7 @@ class BinderView(QWidget):
             direction=direction,
             design=design,
             color=color,
+            interior_color=interior_color,
         )
         overlay.set_progress(0.05)
         self._active_flip_overlay = overlay

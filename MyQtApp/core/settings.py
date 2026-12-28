@@ -20,6 +20,7 @@ DEFAULT_SETTINGS = {
     "tamano_cartas": "Normal",
     "vista_zoom_pct": 100,
     "modo_pantalla": "ventana",
+    "custom_colors": [],
     "tcgmatch_api_key": "",
     "moneda": "USD",
 }

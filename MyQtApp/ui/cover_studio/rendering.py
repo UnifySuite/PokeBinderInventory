@@ -572,27 +572,26 @@ def render_inside_cover_surface(
         render_advanced_elements(painter, rect, non_text_elements)
         painter.restore()
 
-    # Emblema de título / subtítulo del interior de portada (siempre encima de stickers y figuras)
+    # Emblema de título / subtítulo del interior de portada: vacío por defecto; solo se muestra si el usuario definió texto personalizado
     if adv.get("inside_show_title", True):
-        custom_title = adv.get("inside_title")
-        display_title = custom_title if (custom_title is not None and str(custom_title).strip()) else (folder_name or "Mi Binder")
-        custom_sub = adv.get("inside_subtitle")
-        display_sub = custom_sub if custom_sub is not None else "POKEBINDER  •  INTERIOR PORTADA"
+        custom_title = str(adv.get("inside_title") or "").strip()
+        custom_sub = str(adv.get("inside_subtitle") or "").strip()
 
-        painter.setPen(text_col)
-        painter.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
-        painter.drawText(
-            QRectF(rect.left() + 18, rect.top() + rect.height() * 0.34, rect.width() - 36, 32),
-            Qt.AlignmentFlag.AlignCenter,
-            display_title,
-        )
-        if display_sub:
+        if custom_title:
+            painter.setPen(text_col)
+            painter.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
+            painter.drawText(
+                QRectF(rect.left() + 18, rect.top() + rect.height() * 0.34, rect.width() - 36, 32),
+                Qt.AlignmentFlag.AlignCenter,
+                custom_title,
+            )
+        if custom_sub:
             painter.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
             painter.setPen(QColor(text_col.red(), text_col.green(), text_col.blue(), 120))
             painter.drawText(
                 QRectF(rect.left() + 18, rect.top() + rect.height() * 0.34 + 28, rect.width() - 36, 22),
                 Qt.AlignmentFlag.AlignCenter,
-                display_sub,
+                custom_sub,
             )
 
     if text_elements:

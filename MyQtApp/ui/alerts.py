@@ -363,6 +363,8 @@ def ask_custom_buttons_alert(
         buttons=QMessageBox.StandardButton.NoButton,
         parent=parent,
     )
+    dlg.setMinimumWidth(480)
+    dlg.setMaximumWidth(640)
     # Reemplazar botonera estándar por botones personalizados con el mismo estilo
     card = dlg.findChild(QFrame, "AlertCard")
     if card is not None and card.layout() is not None:
@@ -371,7 +373,10 @@ def ask_custom_buttons_alert(
             while old_btn_item.layout().count():
                 ch = old_btn_item.layout().takeAt(0)
                 if ch and ch.widget():
-                    ch.widget().deleteLater()
+                    w_old = ch.widget()
+                    w_old.hide()
+                    w_old.setParent(None)
+                    w_old.deleteLater()
 
         dark_mode = bool(load_settings().get("tema_oscuro", False))
         _ico, acc_l, acc_d = _KIND_VISUALS.get(kind, _KIND_VISUALS["warning"])
@@ -387,7 +392,7 @@ def ask_custom_buttons_alert(
                 color: #ffffff;
                 border: 1.5px solid {accent};
                 border-radius: 9px;
-                padding: 6px 16px;
+                padding: 6px 18px;
                 font-size: 12px;
                 font-weight: 700;
             }}
@@ -402,7 +407,7 @@ def ask_custom_buttons_alert(
                 color: {sec_fg};
                 border: 1.5px solid {border_col};
                 border-radius: 9px;
-                padding: 6px 16px;
+                padding: 6px 18px;
                 font-size: 12px;
                 font-weight: 600;
             }}
@@ -414,7 +419,7 @@ def ask_custom_buttons_alert(
 
         chosen = [None]
         row = QHBoxLayout()
-        row.setSpacing(8)
+        row.setSpacing(10)
         row.addStretch()
 
         def _pick(k: str):
@@ -424,9 +429,11 @@ def ask_custom_buttons_alert(
         for key, lbl in button_labels:
             btn = QPushButton(lbl, card)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setFixedHeight(34)
+            btn.setFixedHeight(36)
             is_prim = (key == default_key)
             btn.setStyleSheet(primary_style if is_prim else secondary_style)
+            btn.adjustSize()
+            btn.setMinimumWidth(max(96, btn.sizeHint().width() + 12))
             if is_prim:
                 btn.setDefault(True)
             btn.clicked.connect(lambda checked=False, _k=key: _pick(_k))
@@ -492,3 +499,92 @@ def install_custom_alerts() -> None:
     QMessageBox.warning = staticmethod(_patched_warning)
     QMessageBox.critical = staticmethod(_patched_critical)
     QMessageBox.question = staticmethod(_patched_question)
+
+
+_COLOR_DIALOG_INSTALLED: bool = False
+
+
+def sync_custom_colors_to_dialog() -> None:
+    """Carga los hasta 16 colores personalizados guardados en settings.json dentro de QColorDialog."""
+    try:
+        from PyQt6.QtGui import QColor
+        from PyQt6.QtWidgets import QColorDialog
+
+        saved = load_settings().get("custom_colors", [])
+        if not isinstance(saved, list):
+            return
+        max_slots = QColorDialog.customCount()
+        for idx in range(max_slots):
+            if idx < len(saved) and isinstance(saved[idx], str) and QColor(saved[idx]).isValid():
+                QColorDialog.setCustomColor(idx, QColor(saved[idx]))
+            else:
+                QColorDialog.setCustomColor(idx, QColor("#ffffff"))
+    except Exception:
+        pass
+
+
+def persist_custom_colors_from_dialog(chosen_color=None) -> list[str]:
+    """
+    Lee los Custom Colors de QColorDialog, añade automáticamente `chosen_color` si es nuevo,
+    y los persiste de forma permanente en `settings.json` (incluido en exportaciones de perfil).
+    """
+    try:
+        from PyQt6.QtGui import QColor
+        from PyQt6.QtWidgets import QColorDialog
+        from MyQtApp.config import save_settings
+
+        max_slots = QColorDialog.customCount()
+        colors: list[str] = []
+        seen: set[str] = set()
+
+        for idx in range(max_slots):
+            c = QColorDialog.customColor(idx)
+            if c.isValid():
+                hx = c.name().lower()
+                # Ignorar los slots blancos vacíos por defecto de Qt
+                if hx != "#ffffff" and hx not in seen:
+                    colors.append(hx)
+                    seen.add(hx)
+
+        if chosen_color is not None and chosen_color.isValid():
+            ch_hex = chosen_color.name().lower()
+            if ch_hex != "#ffffff" and ch_hex not in seen:
+                if len(colors) < max_slots:
+                    colors.append(ch_hex)
+                else:
+                    colors = [ch_hex] + colors[: max_slots - 1]
+
+        settings = load_settings()
+        settings["custom_colors"] = colors[:max_slots]
+        save_settings(settings)
+
+        # Reflejar inmediatamente el orden actualizado en los 16 slots del diálogo
+        for idx in range(max_slots):
+            if idx < len(colors):
+                QColorDialog.setCustomColor(idx, QColor(colors[idx]))
+            else:
+                QColorDialog.setCustomColor(idx, QColor("#ffffff"))
+        return colors[:max_slots]
+    except Exception:
+        return []
+
+
+def install_persistent_color_dialog() -> None:
+    """Hace persistentes los Custom Colors de QColorDialog.getColor en toda la aplicación."""
+    global _COLOR_DIALOG_INSTALLED
+    if _COLOR_DIALOG_INSTALLED:
+        return
+    _COLOR_DIALOG_INSTALLED = True
+
+    from PyQt6.QtWidgets import QColorDialog
+
+    orig_get_color = QColorDialog.getColor
+    sync_custom_colors_to_dialog()
+
+    def _patched_get_color(*args, **kwargs):
+        sync_custom_colors_to_dialog()
+        chosen = orig_get_color(*args, **kwargs)
+        persist_custom_colors_from_dialog(chosen if (chosen is not None and chosen.isValid()) else None)
+        return chosen
+
+    QColorDialog.getColor = staticmethod(_patched_get_color)

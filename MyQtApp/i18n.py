@@ -724,6 +724,27 @@ TRANSLATIONS = {
         "日本語": "検索でオプションのカード言語を有効にします（オンデマンド取得）",
         "Français": "Activez des langues de cartes optionnelles dans Rechercher (téléchargées à la demande)",
         "Português": "Ative idiomas opcionais de cartas em Buscar (baixados sob demanda)"
+    },
+    "Vista páginas": {
+        "Español": "Vista páginas",
+        "English": "Page view",
+        "日本語": "ページ表示",
+        "Français": "Vue pages",
+        "Português": "Modo páginas"
+    },
+    "Vista carpeta": {
+        "Español": "Vista carpeta",
+        "English": "Binder view",
+        "日本語": "バインダー表示",
+        "Français": "Vue classeur",
+        "Português": "Modo pasta"
+    },
+    "Alterna entre la vista clásica de carpeta (2 páginas) y la vista directa por página individual más grande": {
+        "Español": "Alterna entre la vista clásica de carpeta (2 páginas) y la vista directa por página individual más grande",
+        "English": "Switch between classic 2-page binder view and a simpler, larger single-page view",
+        "日本語": "見開きバインダー表示と大きく見やすい1ページ表示を切り替えます",
+        "Français": "Alterne entre la vue classeur classique (2 pages) et une vue page individuelle plus grande",
+        "Português": "Alterna entre a visão clássica de pasta (2 páginas) e a visão direta de página individual maior"
     }
 }
 

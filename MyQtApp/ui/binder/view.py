@@ -17,7 +17,7 @@ from PyQt6.QtGui import (
 )
 from sqlalchemy import func
 
-from MyQtApp.config import IMAGES_DIR, BINDER_DATA_FILE
+from MyQtApp.config import IMAGES_DIR, BINDER_DATA_FILE, load_settings, save_settings
 from MyQtApp.session import SessionLocal
 from MyQtApp.models import Cartas, UsuarioCarta
 from MyQtApp.app.getImgs import get_pixmap_from_zip, get_webp_pixmap, get_card_placeholder_pixmap
@@ -29,8 +29,10 @@ from MyQtApp.ui.BinderCoverWidget import (
 from MyQtApp.ui.AdvancedCoverStudio import AdvancedCoverStudioDialog
 from MyQtApp.ui.BinderBookAnimations import (
     BinderSpreadFrame,
+    ZoomedSpreadViewport,
     PageFlipAnimationOverlay,
     BinderOpenAnimationOverlay,
+    BinderViewZoomOverlay,
     BinderPageMinimap,
     render_transparent_cover_pixmap,
 )
@@ -51,6 +53,7 @@ from MyQtApp.ui.binder.constants import (
     BINDER_MODES,
     BINDER_MODE_ORDER,
     compute_responsive_binder_metrics,
+    compute_responsive_single_page_metrics,
 )
 from MyQtApp.ui.binder.dialogs import (
     open_binder_editor_dialog,
@@ -71,6 +74,8 @@ from MyQtApp.ui.binder.widgets import (
     BinderSlot,
     BinderPage,
     BinderInsideCoverWidget,
+    SinglePageSheetFrame,
+    FloatingSideNavButton,
 )
 from MyQtApp.ui.binder.sidebar import InventorySidebar
 
@@ -78,6 +83,7 @@ from MyQtApp.ui.binder.sidebar import InventorySidebar
 class BinderView(QWidget):
     open_binder_in_print_requested = pyqtSignal(str, str)  # (folder_id, mode: "print" | "csv")
     inside_binder_changed = pyqtSignal(bool)
+    selection_count_changed = pyqtSignal(int)
 
     def __init__(self, usuario, parent=None):
         super().__init__(parent)
@@ -85,9 +91,13 @@ class BinderView(QWidget):
         self.binder_data = {}
         self.current_folder_id = None
         self.current_spread_index = 0 # 0 means pages 0 and 1
+        self.current_page_index = 0   # Used in single-page ('paginas') mode
+        _saved_view_mode = str(load_settings().get("binder_view_mode", "carpeta") or "carpeta").strip().lower()
+        self.binder_view_mode = "paginas" if _saved_view_mode == "paginas" else "carpeta"
         self.current_mode = "3x3" # mode determined by folder
         self._active_flip_overlay = None
         self._active_open_overlay = None
+        self._active_view_zoom_overlay = None
         self._drag_turn_state = None
         self._folder_cover_widgets = {}
         self._card_meta_cache: dict[tuple[str, str], Cartas] = {}
@@ -231,6 +241,7 @@ class BinderView(QWidget):
             and obj is self.spread_stack
             and event.type() == QEvent.Type.Resize
         ):
+            self._position_floating_page_nav()
             if (
                 self.is_inside_binder()
                 and self._active_flip_overlay is None
@@ -361,6 +372,18 @@ class BinderView(QWidget):
         self._refresh_ver_detalles_btn_style()
         details_row.addWidget(self.btn_ver_detalles)
 
+        self.btn_vista_paginas = QPushButton(t("Vista páginas"))
+        self.btn_vista_paginas.setCheckable(True)
+        self.btn_vista_paginas.setChecked(self.is_single_page_mode())
+        self.btn_vista_paginas.setFixedHeight(26)
+        self.btn_vista_paginas.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_vista_paginas.setToolTip(
+            t("Alterna entre la vista clásica de carpeta (2 páginas) y la vista directa por página individual más grande")
+        )
+        self.btn_vista_paginas.clicked.connect(self.toggle_binder_view_mode)
+        self._refresh_vista_paginas_btn_style()
+        details_row.addWidget(self.btn_vista_paginas)
+
         self.btn_mover_hojas = QPushButton(t("Mover hojas"))
         self.btn_mover_hojas.setCheckable(True)
         self.btn_mover_hojas.setChecked(False)
@@ -374,28 +397,91 @@ class BinderView(QWidget):
         details_row.addWidget(self.btn_mover_hojas)
 
         details_row.addStretch()
+
+        # Indicador discreto de página y botón Quitar contextual para Vista páginas (derecha de la barra)
+        self.lbl_single_page_badge = QLabel(f"{t('Página')} 1")
+        self.lbl_single_page_badge.setStyleSheet("""
+            QLabel {
+                background-color: rgba(245, 107, 123, 0.12);
+                color: #5a2a3a;
+                font-size: 11px;
+                font-weight: 700;
+                border: 1px solid #f2b8c3;
+                border-radius: 9px;
+                padding: 3px 12px;
+            }
+        """)
+        self.lbl_single_page_badge.hide()
+        details_row.addWidget(self.lbl_single_page_badge)
+
+        self.btn_quitar_single = QPushButton(t("Quitar"))
+        self.btn_quitar_single.setFixedHeight(26)
+        self.btn_quitar_single.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_quitar_single.setStyleSheet("""
+            QPushButton {
+                background-color: #ef4444;
+                color: #ffffff;
+                font-size: 11px;
+                font-weight: 700;
+                border: none;
+                border-radius: 9px;
+                padding: 2px 12px;
+            }
+            QPushButton:hover {
+                background-color: #dc2626;
+            }
+        """)
+        self.btn_quitar_single.clicked.connect(self.quitar_cartas_seleccionadas)
+        self.btn_quitar_single.hide()
+        details_row.addWidget(self.btn_quitar_single)
+
         right_layout.addLayout(details_row)
+
+        # Cuerpo principal: tira lateral izquierda de páginas (en Vista páginas) + Spread Stack
+        body_row = QHBoxLayout()
+        body_row.setContentsMargins(0, 0, 0, 0)
+        body_row.setSpacing(6)
+
+        self.side_page_minimap = BinderPageMinimap(self, orientation="vertical")
+        self.side_page_minimap.spread_selected.connect(self.jump_to_spread)
+        self.side_page_minimap.page_swap_requested.connect(self.swap_pages)
+        self.side_page_minimap.page_move_clicked.connect(self.on_page_move_clicked)
+        body_row.addWidget(self.side_page_minimap)
 
         # Spread Stack Container (Stacked Widget to allow transition animations)
         self.spread_stack = QStackedWidget()
         self.spread_stack.setMinimumSize(320, 260)
         self.spread_stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.spread_stack.installEventFilter(self)
-        right_layout.addWidget(self.spread_stack, 1) # Expand
+        body_row.addWidget(self.spread_stack, 1) # Expand
+
+        right_layout.addLayout(body_row, 1)
+
+        # Botones circulares flotantes laterales (‹ / ›) para Vista páginas (sin tapar ninguna carta)
+        self.btn_float_prev = FloatingSideNavButton("‹", t("Anterior"), self.spread_stack)
+        self.btn_float_prev.clicked.connect(self.prev_spread)
+        self.btn_float_prev.hide()
+
+        self.btn_float_next = FloatingSideNavButton("›", t("Siguiente"), self.spread_stack)
+        self.btn_float_next.clicked.connect(self.next_spread)
+        self.btn_float_next.hide()
 
         # References to current visible pages
         self.page_left = None
         self.page_right = None
 
-        # Mini-mapa de salto rápido de páginas (Etapa 3)
+        # Mini-mapa horizontal inferior (usado en Vista carpeta)
         self.page_minimap = BinderPageMinimap(self)
         self.page_minimap.spread_selected.connect(self.jump_to_spread)
         self.page_minimap.page_swap_requested.connect(self.swap_pages)
         self.page_minimap.page_move_clicked.connect(self.on_page_move_clicked)
         right_layout.addWidget(self.page_minimap)
 
-        # Pagination Controls
-        controls_layout = QHBoxLayout()
+        # Pagination Controls (barra inferior clásica para Vista carpeta)
+        self.bottom_controls_widget = QWidget()
+        self.bottom_controls_widget.setStyleSheet("background: transparent; border: none;")
+        controls_layout = QHBoxLayout(self.bottom_controls_widget)
+        controls_layout.setContentsMargins(0, 0, 0, 0)
         self.btn_prev = QPushButton(t("Anterior"))
         self.btn_next = QPushButton(t("Siguiente"))
         self.lbl_pages = QLabel(f"{t('Página')} 1 - 2")
@@ -438,17 +524,14 @@ class BinderView(QWidget):
         controls_layout.addWidget(self.btn_quitar)
         controls_layout.addStretch()
         
-        right_layout.addLayout(controls_layout)
+        self.bottom_controls_widget.hide()
+        right_layout.addWidget(self.bottom_controls_widget)
 
-        # Indicador discreto de atajos de teclado (Etapa 1)
-        self.lbl_shortcuts_hint = QLabel(
-            f"{t('Atajos')}:  ← / → {t('Página')}   |   {t('Espacio')} {t('Zoom')}   |   Esc {t('Volver')}"
-        )
-        self.lbl_shortcuts_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_shortcuts_hint.setStyleSheet(
-            "font-size: 11px; color: #8c5a69; background: transparent; border: none; padding-top: 2px;"
-        )
-        right_layout.addWidget(self.lbl_shortcuts_hint)
+        # Indicaciones inferiores ocultas para dejar más espacio limpio al binder
+        self.lbl_shortcuts_hint = QLabel("")
+        self.lbl_shortcuts_hint.hide()
+
+        self._sync_view_mode_chrome()
 
         self.binder_pages_widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._setup_binder_shortcuts()
@@ -482,8 +565,12 @@ class BinderView(QWidget):
                 return False
         return True
 
+    def is_single_page_mode(self) -> bool:
+        return getattr(self, "binder_view_mode", "carpeta") == "paginas"
+
     def _shortcut_prev_spread(self):
-        if self._can_trigger_binder_shortcut() and self.current_spread_index > 0:
+        active_idx = self.current_page_index if self.is_single_page_mode() else self.current_spread_index
+        if self._can_trigger_binder_shortcut() and active_idx > 0:
             self.prev_spread()
 
     def _shortcut_next_spread(self):
@@ -559,6 +646,258 @@ class BinderView(QWidget):
                 continue
             for slot in page.slots:
                 slot.apply_details_visibility()
+
+    def _refresh_vista_paginas_btn_style(self):
+        """Actualiza texto y estilo del botón alternador entre Vista páginas y Vista carpeta."""
+        if not hasattr(self, "btn_vista_paginas") or not self.btn_vista_paginas:
+            return
+        active = self.is_single_page_mode()
+        self.btn_vista_paginas.setChecked(active)
+        self.btn_vista_paginas.setText(t("Vista carpeta") if active else t("Vista páginas"))
+        self.btn_vista_paginas.setToolTip(
+            t("Alterna entre la vista clásica de carpeta (2 páginas) y la vista directa por página individual más grande")
+        )
+        if active:
+            self.btn_vista_paginas.setStyleSheet("""
+                QPushButton {
+                    background-color: #f56b7b;
+                    color: #ffffff;
+                    font-size: 11px;
+                    font-weight: 700;
+                    border: 1.5px solid #d44854;
+                    border-radius: 9px;
+                    padding: 2px 14px;
+                }
+                QPushButton:hover {
+                    background-color: #e05263;
+                }
+            """)
+        else:
+            self.btn_vista_paginas.setStyleSheet("""
+                QPushButton {
+                    background-color: #ffffff;
+                    color: #5a2a3a;
+                    font-size: 11px;
+                    font-weight: 700;
+                    border: 1.5px solid #f2b8c3;
+                    border-radius: 9px;
+                    padding: 2px 14px;
+                }
+                QPushButton:hover {
+                    background-color: #ffdfe6;
+                    border-color: #f56b7b;
+                }
+            """)
+
+    def _sync_view_mode_chrome(self):
+        """Muestra rail vertical en Vista páginas o tira horizontal en Vista carpeta; flechas flotantes en ambas vistas."""
+        single = self.is_single_page_mode()
+        if hasattr(self, "side_page_minimap") and self.side_page_minimap:
+            self.side_page_minimap.setVisible(single)
+        if hasattr(self, "page_minimap") and self.page_minimap:
+            self.page_minimap.setVisible(not single)
+        if hasattr(self, "bottom_controls_widget") and self.bottom_controls_widget:
+            self.bottom_controls_widget.hide()
+        if hasattr(self, "lbl_shortcuts_hint") and self.lbl_shortcuts_hint:
+            self.lbl_shortcuts_hint.hide()
+        if hasattr(self, "lbl_single_page_badge") and self.lbl_single_page_badge:
+            self.lbl_single_page_badge.setVisible(True)
+        if hasattr(self, "btn_quitar_single") and self.btn_quitar_single:
+            self.btn_quitar_single.hide()
+        if hasattr(self, "btn_float_prev") and self.btn_float_prev:
+            self.btn_float_prev.setVisible(True)
+        if hasattr(self, "btn_float_next") and self.btn_float_next:
+            self.btn_float_next.setVisible(True)
+        self._sync_floating_page_nav()
+
+    def _position_floating_page_nav(self):
+        if not hasattr(self, "spread_stack") or not self.spread_stack:
+            return
+        if not hasattr(self, "btn_float_prev") or not hasattr(self, "btn_float_next"):
+            return
+        sw = self.spread_stack.width()
+        sh = self.spread_stack.height()
+        bw = self.btn_float_prev.width()
+        bh = self.btn_float_prev.height()
+        cy = max(8, (sh - bh) // 2)
+
+        left_x = 14
+        right_x = max(14, sw - bw - 14)
+
+        self.btn_float_prev.move(left_x, cy)
+        self.btn_float_next.move(right_x, cy)
+        self.btn_float_prev.raise_()
+        self.btn_float_next.raise_()
+
+    def _sync_floating_page_nav(self):
+        single = self.is_single_page_mode()
+        active_idx = max(0, int(self.current_page_index if single else self.current_spread_index))
+        if hasattr(self, "lbl_single_page_badge") and self.lbl_single_page_badge:
+            self.lbl_single_page_badge.setText(self._format_spread_label(active_idx))
+            self.lbl_single_page_badge.show()
+        if hasattr(self, "btn_quitar_single") and self.btn_quitar_single:
+            self.btn_quitar_single.hide()
+        if hasattr(self, "btn_float_prev") and self.btn_float_prev:
+            self.btn_float_prev.apply_theme()
+            self.btn_float_prev.setToolTip(t("Anterior"))
+            self.btn_float_prev.setEnabled(active_idx > 0)
+            self.btn_float_prev.show()
+        if hasattr(self, "btn_float_next") and self.btn_float_next:
+            self.btn_float_next.apply_theme()
+            self.btn_float_next.setToolTip(t("Siguiente"))
+            self.btn_float_next.setEnabled(True)
+            self.btn_float_next.show()
+        self._position_floating_page_nav()
+
+    def _widget_rect_in_binder_pages(self, widget: QWidget, local_rect: QRectF | None = None) -> QRectF | None:
+        if widget is None or not widget.isVisible():
+            return None
+        r = local_rect if local_rect is not None else QRectF(0.0, 0.0, float(widget.width()), float(widget.height()))
+        if r.width() < 20 or r.height() < 20:
+            return None
+        tl = widget.mapTo(self.binder_pages_widget, r.topLeft().toPoint())
+        return QRectF(float(tl.x()), float(tl.y()), r.width(), r.height())
+
+    def toggle_binder_view_mode(self):
+        """Alterna entre modo carpeta (2 páginas) y modo página individual con animación fluida de zoom."""
+        self.stop_active_animations()
+
+        animaciones_activas = bool(load_settings().get("animaciones", True))
+        can_animate = (
+            animaciones_activas
+            and bool(self.current_folder_id)
+            and self.is_inside_binder()
+            and self.binder_pages_widget.isVisible()
+            and self.spread_stack.currentWidget() is not None
+        )
+
+        going_to_single = not self.is_single_page_mode()
+        bg_from_pix = None
+        start_rect = None
+        start_zoom_pix = None
+        clip_from_rect = None
+
+        if can_animate:
+            try:
+                cur_w = self.spread_stack.currentWidget()
+                cur_frame = cur_w.spread_frame if isinstance(cur_w, ZoomedSpreadViewport) else cur_w
+                if isinstance(cur_frame, BinderSpreadFrame):
+                    board_local = cur_frame.get_board_rect()
+                    start_rect = self._widget_rect_in_binder_pages(cur_frame, board_local)
+                    clip_from_rect = self._widget_rect_in_binder_pages(self.spread_stack)
+                    if not going_to_single:
+                        start_zoom_pix = cur_frame.grab(board_local.toRect())
+                    # Capturar fondo origen limpio SIN el binder detrás (evita doble imagen/desfase)
+                    cur_w.setVisible(False)
+                    if hasattr(self, "btn_float_prev") and self.btn_float_prev:
+                        self.btn_float_prev.setVisible(False)
+                    if hasattr(self, "btn_float_next") and self.btn_float_next:
+                        self.btn_float_next.setVisible(False)
+                    bg_from_pix = self.binder_pages_widget.grab()
+                    cur_w.setVisible(True)
+            except Exception:
+                can_animate = False
+
+        if can_animate:
+            self.binder_pages_widget.setUpdatesEnabled(False)
+
+        try:
+            if self.is_single_page_mode():
+                p = max(0, int(self.current_page_index))
+                self.current_spread_index = 0 if p == 0 else (p + 1) // 2
+                self.binder_view_mode = "carpeta"
+            else:
+                p_l, p_r = self._spread_page_indices(self.current_spread_index)
+                self.current_page_index = p_l if p_l is not None else p_r
+                self.binder_view_mode = "paginas"
+
+            try:
+                settings = load_settings()
+                settings["binder_view_mode"] = self.binder_view_mode
+                save_settings(settings)
+            except Exception:
+                pass
+
+            self._refresh_vista_paginas_btn_style()
+            self._sync_view_mode_chrome()
+            self._last_spread_metrics = None
+            if self.current_folder_id:
+                self.update_spread(direction=0)
+                self._apply_responsive_spread_size(force=True)
+                self.update_selection_state()
+
+            if can_animate and bg_from_pix is not None and start_rect is not None:
+                try:
+                    # Recalcular todos los layouts en cadena sin pintar un frame intermedio en pantalla
+                    w_iter = self.spread_stack
+                    chain = []
+                    while w_iter is not None:
+                        chain.append(w_iter)
+                        if w_iter is self.binder_pages_widget:
+                            break
+                        w_iter = w_iter.parentWidget()
+                    for w_node in reversed(chain):
+                        if w_node.layout():
+                            w_node.layout().activate()
+
+                    # Reaplicar métricas responsivas ya con el nuevo tamaño real de spread_stack
+                    self._apply_responsive_spread_size(force=True)
+
+                    new_w = self.spread_stack.currentWidget()
+                    if isinstance(new_w, ZoomedSpreadViewport):
+                        new_w.setGeometry(self.spread_stack.rect())
+                        new_w.sync_layout(animate=False)
+                    elif new_w is not None:
+                        new_w.setGeometry(self.spread_stack.rect())
+                        if new_w.layout():
+                            new_w.layout().activate()
+                    self._position_floating_page_nav()
+
+                    new_frame = new_w.spread_frame if isinstance(new_w, ZoomedSpreadViewport) else new_w
+                    end_rect = None
+                    zoom_pix = start_zoom_pix
+
+                    if isinstance(new_frame, BinderSpreadFrame):
+                        board_local = new_frame.get_board_rect()
+                        end_rect = self._widget_rect_in_binder_pages(new_frame, board_local)
+                        if going_to_single:
+                            zoom_pix = new_frame.grab(board_local.toRect())
+
+                    if end_rect is not None and zoom_pix is not None and not zoom_pix.isNull():
+                        clip_to_rect = self._widget_rect_in_binder_pages(self.spread_stack)
+                        # Capturar fondo destino limpio SIN el binder ni flechas detrás
+                        new_w.setVisible(False)
+                        if hasattr(self, "btn_float_prev") and self.btn_float_prev:
+                            self.btn_float_prev.setVisible(False)
+                        if hasattr(self, "btn_float_next") and self.btn_float_next:
+                            self.btn_float_next.setVisible(False)
+                        bg_to_pix = self.binder_pages_widget.grab()
+                        new_w.setVisible(True)
+                        self._sync_floating_page_nav()
+
+                        overlay = BinderViewZoomOverlay(
+                            parent=self.binder_pages_widget,
+                            bg_from_pix=bg_from_pix,
+                            bg_to_pix=bg_to_pix,
+                            zoom_pix=zoom_pix,
+                            start_rect=start_rect,
+                            end_rect=end_rect,
+                            zoom_in=going_to_single,
+                            clip_from_rect=clip_from_rect,
+                            clip_to_rect=clip_to_rect,
+                        )
+                        self._active_view_zoom_overlay = overlay
+                        overlay.animation_finished.connect(
+                            lambda target_ov=overlay: setattr(self, "_active_view_zoom_overlay", None)
+                            if self._active_view_zoom_overlay is target_ov
+                            else None
+                        )
+                except Exception as e:
+                    print(f"Error en animación de zoom de vista del binder: {e}")
+        finally:
+            if can_animate:
+                self.binder_pages_widget.setUpdatesEnabled(True)
+                self.binder_pages_widget.update()
 
     def _refresh_mover_hojas_btn_style(self):
         if not hasattr(self, "btn_mover_hojas") or not self.btn_mover_hojas:
@@ -804,6 +1143,18 @@ class BinderView(QWidget):
             except Exception:
                 pass
 
+        zoom_ov = getattr(self, "_active_view_zoom_overlay", None)
+        self._active_view_zoom_overlay = None
+        if zoom_ov is not None:
+            try:
+                if hasattr(zoom_ov, "cancel"):
+                    zoom_ov.cancel()
+                else:
+                    zoom_ov.hide()
+                    zoom_ov.deleteLater()
+            except Exception:
+                pass
+
         if getattr(self, "_drag_turn_state", None):
             try:
                 ns = self._drag_turn_state.get("new_spread")
@@ -821,7 +1172,8 @@ class BinderView(QWidget):
             pass
         try:
             if hasattr(self, "btn_prev"):
-                self.btn_prev.setEnabled(self.current_spread_index > 0)
+                active_idx = self.current_page_index if self.is_single_page_mode() else self.current_spread_index
+                self.btn_prev.setEnabled(active_idx > 0)
             if hasattr(self, "btn_next"):
                 self.btn_next.setEnabled(True)
         except Exception:
@@ -883,6 +1235,7 @@ class BinderView(QWidget):
         folder = folders[folder_id]
         self.current_mode = folder.get("mode", "3x3")
         self.current_spread_index = 0
+        self.current_page_index = 0
         if getattr(self, "move_pages_mode", False):
             self.move_pages_mode = False
             self._selected_move_page = None
@@ -1323,6 +1676,8 @@ class BinderView(QWidget):
         else:
             self.btn_quitar.setText(t("Quitar"))
             self.btn_quitar.setEnabled(False)
+        self.selection_count_changed.emit(count)
+        self._sync_floating_page_nav()
 
     def quitar_cartas_seleccionadas(self):
         selected_slots = self.get_selected_slots()
@@ -1369,9 +1724,12 @@ class BinderView(QWidget):
         self.btn_prev.setText(t("Anterior"))
         self.btn_next.setText(t("Siguiente"))
         self.btn_quitar.setText(t("Quitar") if not self.get_selected_slots() else f"{t('Quitar')} ({len(self.get_selected_slots())})")
-        self.lbl_pages.setText(self._format_spread_label(self.current_spread_index))
+        active_idx = self.current_page_index if self.is_single_page_mode() else self.current_spread_index
+        self.lbl_pages.setText(self._format_spread_label(active_idx))
         self._refresh_ver_detalles_btn_style()
+        self._refresh_vista_paginas_btn_style()
         self._refresh_mover_hojas_btn_style()
+        self._sync_floating_page_nav()
         self._apply_move_mode_to_visible_pages()
         if hasattr(self.inventory, 'retranslate_ui'):
             self.inventory.retranslate_ui()
@@ -1486,6 +1844,10 @@ class BinderView(QWidget):
         # Disable buttons temporarily during transition
         self.btn_prev.setEnabled(False)
         self.btn_next.setEnabled(False)
+        if hasattr(self, "btn_float_prev") and self.btn_float_prev:
+            self.btn_float_prev.setEnabled(False)
+        if hasattr(self, "btn_float_next") and self.btn_float_next:
+            self.btn_float_next.setEnabled(False)
         for btn in self.mode_buttons.values():
             btn.setEnabled(False)
             
@@ -1562,6 +1924,13 @@ class BinderView(QWidget):
                 
         self.anim_opacity_new.finished.connect(on_finished)
         
+    @staticmethod
+    def _page_to_spread_and_side(page_idx: int) -> tuple[int, str]:
+        p = max(0, int(page_idx))
+        spread_idx = 0 if p == 0 else (p + 1) // 2
+        side = "left" if (p % 2 == 1) else "right"
+        return spread_idx, side
+
     def _spread_page_indices(self, spread_index: int) -> tuple[int | None, int]:
         """Retorna (p_idx_left, p_idx_right). En el pliego 0, la izquierda es interior de portada (None) y la derecha es página 0."""
         if spread_index <= 0:
@@ -1570,13 +1939,15 @@ class BinderView(QWidget):
         return p1, p1 + 1
 
     def _format_spread_label(self, spread_index: int) -> str:
+        if self.is_single_page_mode():
+            return f"{t('Página')} {max(0, int(spread_index)) + 1}"
         p_left, p_right = self._spread_page_indices(spread_index)
         if p_left is None:
             return f"{t('Portada')}  |  {t('Página')} {p_right + 1}"
         return f"{t('Página')} {p_left + 1} - {p_right + 1}"
 
     def _get_responsive_metrics(self, mode: str | None = None) -> dict:
-        """Calcula dimensiones responsivas del pliego según el espacio actual de spread_stack."""
+        """Calcula dimensiones responsivas del pliego o página individual según el espacio disponible."""
         target_mode = mode if mode else self.current_mode
         avail_w = 0
         avail_h = 0
@@ -1586,6 +1957,8 @@ class BinderView(QWidget):
         if (avail_w < 200 or avail_h < 150) and hasattr(self, "main_stack") and self.main_stack is not None:
             avail_w = max(avail_w, self.main_stack.width() - 32)
             avail_h = max(avail_h, self.main_stack.height() - 220)
+        if self.is_single_page_mode():
+            return compute_responsive_single_page_metrics(target_mode, avail_w, avail_h)
         return compute_responsive_binder_metrics(target_mode, avail_w, avail_h)
 
     def _apply_responsive_spread_size(self, force: bool = False):
@@ -1599,7 +1972,31 @@ class BinderView(QWidget):
         ):
             return
         current_spread = self.spread_stack.currentWidget() if hasattr(self, "spread_stack") else None
-        if not current_spread or not isinstance(current_spread, BinderSpreadFrame):
+        if not current_spread:
+            return
+
+        if isinstance(current_spread, SinglePageSheetFrame):
+            metrics = self._get_responsive_metrics(self.current_mode)
+            if not force and self._last_spread_metrics == metrics:
+                return
+            self._last_spread_metrics = dict(metrics)
+            if isinstance(self.page_left, BinderPage):
+                self.page_left.set_slot_dimensions(
+                    metrics["slot_w"],
+                    metrics["slot_h"],
+                    metrics["card_w"],
+                    metrics["card_h"],
+                    slot_spacing=metrics["slot_spacing"],
+                    page_margin=metrics["page_margin"],
+                    binding_strip_w=metrics.get("binding_strip_w", 16),
+                )
+            if current_spread.layout():
+                current_spread.layout().activate()
+            current_spread.update()
+            return
+
+        target_frame = current_spread.spread_frame if isinstance(current_spread, ZoomedSpreadViewport) else current_spread
+        if not isinstance(target_frame, BinderSpreadFrame):
             return
 
         metrics = self._get_responsive_metrics(self.current_mode)
@@ -1607,7 +2004,7 @@ class BinderView(QWidget):
             return
         self._last_spread_metrics = dict(metrics)
 
-        current_spread.set_spine_spacing(metrics["spine_spacing"])
+        target_frame.set_spine_spacing(metrics["spine_spacing"])
         for page in (self.page_left, self.page_right):
             if isinstance(page, BinderPage):
                 page.set_slot_dimensions(
@@ -1625,18 +2022,31 @@ class BinderView(QWidget):
                     slot_spacing=metrics["slot_spacing"],
                     page_margin=metrics["page_margin"],
                 )
-        if current_spread.layout():
-            current_spread.layout().activate()
-        current_spread.update()
+        if target_frame.layout():
+            target_frame.layout().activate()
+        target_frame.update()
+        if isinstance(current_spread, ZoomedSpreadViewport):
+            current_spread.sync_layout(animate=False)
+            self._position_floating_page_nav()
 
     def create_spread_widget(self, spread_index, mode=None):
         folder_name, design, color, _ = self._get_current_folder_theme()
         _custom_img, interior_color, _locked = self._get_current_folder_extra()
         binder_type = self._get_current_folder_type()
+        target_mode = mode if mode else self.current_mode
+        cfg = self._get_responsive_metrics(target_mode)
+        self._last_spread_metrics = dict(cfg)
+
+        single_mode = self.is_single_page_mode()
+        if single_mode:
+            real_spread_idx, focus_side = self._page_to_spread_and_side(spread_index)
+        else:
+            real_spread_idx, focus_side = int(spread_index), "right"
+
         spread_widget = BinderSpreadFrame(
             design=design,
             color=color,
-            can_go_prev=(spread_index > 0),
+            can_go_prev=(real_spread_idx > 0),
             interior_color=interior_color,
             binder_type=binder_type,
         )
@@ -1644,11 +2054,7 @@ class BinderView(QWidget):
         spread_widget.drag_turn_moved.connect(self._on_drag_turn_moved)
         spread_widget.drag_turn_released.connect(self._on_drag_turn_released)
 
-        p_idx_1, p_idx_2 = self._spread_page_indices(spread_index)
-
-        target_mode = mode if mode else self.current_mode
-        cfg = self._get_responsive_metrics(target_mode)
-        self._last_spread_metrics = dict(cfg)
+        p_idx_1, p_idx_2 = self._spread_page_indices(real_spread_idx)
         spread_widget.set_spine_spacing(cfg["spine_spacing"])
 
         if p_idx_1 is None:
@@ -1714,21 +2120,51 @@ class BinderView(QWidget):
         spread_widget.spread_layout.addWidget(page_left)
         spread_widget.spread_layout.addWidget(page_right)
 
+        if single_mode:
+            viewport = ZoomedSpreadViewport(
+                spread_frame=spread_widget,
+                page_left=page_left,
+                page_right=page_right,
+                spread_index=real_spread_idx,
+                focus_side=focus_side,
+            )
+            viewport.folder_id = self.current_folder_id
+            viewport.mode = target_mode
+            return viewport, page_left, page_right
+
         return spread_widget, page_left, page_right
 
     def update_spread(self, direction=0):
-        new_spread, new_left, new_right = self.create_spread_widget(self.current_spread_index)
+        single_mode = self.is_single_page_mode()
+        active_idx = self.current_page_index if single_mode else self.current_spread_index
 
         # UI controls update
-        self.lbl_pages.setText(self._format_spread_label(self.current_spread_index))
-        self.btn_prev.setEnabled(self.current_spread_index > 0)
+        self.lbl_pages.setText(self._format_spread_label(active_idx))
+        self.btn_prev.setEnabled(active_idx > 0)
         self.btn_next.setEnabled(True)
+        self._sync_view_mode_chrome()
         self.refresh_page_minimap()
 
         # Respect global animation setting
-        from MyQtApp.config import load_settings
         settings = load_settings()
         animaciones_activas = settings.get("animaciones", True)
+
+        # En Vista páginas (zoom): si estamos navegando (direction != 0) dentro del MISMO pliego,
+        # MISMA carpeta y MISMO modo (ej. Pág 2 <-> Pág 3), deslizamos suavemente en horizontal sin reconstruir.
+        if single_mode and direction != 0:
+            target_spread_idx, target_side = self._page_to_spread_and_side(active_idx)
+            cur_w = self.spread_stack.currentWidget() if hasattr(self, "spread_stack") else None
+            if (
+                isinstance(cur_w, ZoomedSpreadViewport)
+                and cur_w.spread_index == target_spread_idx
+                and getattr(cur_w, "folder_id", None) == self.current_folder_id
+                and getattr(cur_w, "mode", None) == self.current_mode
+            ):
+                cur_w.pan_to_side(target_side, animate=animaciones_activas)
+                self._position_floating_page_nav()
+                return
+
+        new_spread, new_left, new_right = self.create_spread_widget(active_idx)
 
         if direction == 0 or not animaciones_activas:
             while self.spread_stack.count() > 0:
@@ -1740,8 +2176,36 @@ class BinderView(QWidget):
             self.spread_stack.setCurrentWidget(new_spread)
             self.page_left = new_left
             self.page_right = new_right
+            if isinstance(new_spread, ZoomedSpreadViewport):
+                new_spread.sync_layout(animate=False)
+            self._position_floating_page_nav()
         else:
             self.flip_page_transition(new_spread, direction, new_left, new_right)
+
+    def _single_page_fade_transition(self, new_sheet, new_page):
+        """Transición rápida y limpia de cambio de página para la vista directa por página."""
+        while self.spread_stack.count() > 0:
+            old_w = self.spread_stack.widget(0)
+            self.spread_stack.removeWidget(old_w)
+            old_w.deleteLater()
+
+        self.spread_stack.addWidget(new_sheet)
+        self.spread_stack.setCurrentWidget(new_sheet)
+        self.page_left = new_page
+        self.page_right = None
+        self._position_floating_page_nav()
+
+        eff = QGraphicsOpacityEffect(new_sheet)
+        eff.setOpacity(0.18)
+        new_sheet.setGraphicsEffect(eff)
+        anim = QPropertyAnimation(eff, b"opacity", new_sheet)
+        anim.setDuration(150)
+        anim.setStartValue(0.18)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.finished.connect(lambda: new_sheet.setGraphicsEffect(None))
+        new_sheet._page_fade_anim = anim
+        anim.start()
 
     @staticmethod
     def _grab_page_transparent(widget: QWidget) -> QPixmap:
@@ -1767,9 +2231,15 @@ class BinderView(QWidget):
     def flip_page_transition(self, new_spread, direction, new_left, new_right):
         """Transición 3D realista de cambio de página con curvatura orgánica, sombras y anillas."""
         current_spread = self.spread_stack.currentWidget()
+        cur_is_zoomed = isinstance(current_spread, ZoomedSpreadViewport)
+        new_is_zoomed = isinstance(new_spread, ZoomedSpreadViewport)
+        cur_frame = current_spread.spread_frame if cur_is_zoomed else current_spread
+        new_frame = new_spread.spread_frame if new_is_zoomed else new_spread
+
         if (
             not current_spread
-            or not isinstance(current_spread, BinderSpreadFrame)
+            or not isinstance(cur_frame, BinderSpreadFrame)
+            or not isinstance(new_frame, BinderSpreadFrame)
             or not self.page_left
             or not self.page_right
         ):
@@ -1777,6 +2247,9 @@ class BinderView(QWidget):
             self.spread_stack.setCurrentWidget(new_spread)
             self.page_left = new_left
             self.page_right = new_right
+            if new_is_zoomed:
+                new_spread.sync_layout(animate=False)
+            self._position_floating_page_nav()
             return
 
         if self._active_flip_overlay is not None:
@@ -1786,17 +2259,26 @@ class BinderView(QWidget):
                 pass
             self._active_flip_overlay = None
 
+        old_side = current_spread.focus_side if cur_is_zoomed else None
+        target_side = new_spread.focus_side if new_is_zoomed else None
+
         # Capturar las 2 páginas actuales con fondo transparente
         old_left_pix = self._grab_page_transparent(self.page_left)
         old_right_pix = self._grab_page_transparent(self.page_right)
         board_rect, left_rect, right_rect = self._capture_spread_geometries(
-            current_spread, self.page_left, self.page_right
+            cur_frame, self.page_left, self.page_right
         )
 
         # Preparar nuevo pliego con la misma geometría exacta para capturar sus páginas
         self.spread_stack.addWidget(new_spread)
         new_spread.setGeometry(current_spread.geometry())
-        new_spread.layout().activate()
+        if new_is_zoomed:
+            # Mantener el lomo en la misma posición durante el giro 3D y luego deslizar hacia target_side
+            if old_side in ("left", "right"):
+                new_spread.focus_side = old_side
+            new_spread.sync_layout(animate=False)
+        elif new_spread.layout():
+            new_spread.layout().activate()
         new_left_pix = self._grab_page_transparent(new_left)
         new_right_pix = self._grab_page_transparent(new_right)
 
@@ -1809,6 +2291,10 @@ class BinderView(QWidget):
         self.page_right = new_right
         self.btn_prev.setEnabled(False)
         self.btn_next.setEnabled(False)
+        if hasattr(self, "btn_float_prev") and self.btn_float_prev:
+            self.btn_float_prev.setEnabled(False)
+        if hasattr(self, "btn_float_next") and self.btn_float_next:
+            self.btn_float_next.setEnabled(False)
 
         _, design, color, _ = self._get_current_folder_theme()
         _custom_img, interior_color, _locked = self._get_current_folder_extra()
@@ -1827,11 +2313,16 @@ class BinderView(QWidget):
             interior_color=interior_color,
         )
         self._active_flip_overlay = overlay
+        self._position_floating_page_nav()
 
         def on_flip_done(_completed):
             self._active_flip_overlay = None
-            self.btn_prev.setEnabled(self.current_spread_index > 0)
+            active_idx = self.current_page_index if self.is_single_page_mode() else self.current_spread_index
+            self.btn_prev.setEnabled(active_idx > 0)
             self.btn_next.setEnabled(True)
+            if new_is_zoomed and target_side in ("left", "right"):
+                new_spread.pan_to_side(target_side, animate=True)
+            self._sync_floating_page_nav()
 
         overlay.flip_completed.connect(on_flip_done)
         overlay.start_auto_flip(duration_ms=520, start_val=0.0, end_val=1.0)
@@ -1890,6 +2381,10 @@ class BinderView(QWidget):
         self._active_flip_overlay = overlay
         self.btn_prev.setEnabled(False)
         self.btn_next.setEnabled(False)
+        if hasattr(self, "btn_float_prev") and self.btn_float_prev:
+            self.btn_float_prev.setEnabled(False)
+        if hasattr(self, "btn_float_next") and self.btn_float_next:
+            self.btn_float_next.setEnabled(False)
 
         self._drag_turn_state = {
             "direction": direction,
@@ -2086,6 +2581,10 @@ class BinderView(QWidget):
 
     def _get_visible_slot(self, page_idx: int, slot_idx: int):
         """Retorna el BinderSlot visible si page_idx está actualmente renderizado en pantalla."""
+        if self.is_single_page_mode():
+            if page_idx == self.current_page_index and self.page_left is not None and hasattr(self.page_left, "get_slot"):
+                return self.page_left.get_slot(slot_idx)
+            return None
         p_l, p_r = self._spread_page_indices(self.current_spread_index)
         target_page_widget = None
         if p_l is not None and page_idx == p_l:
@@ -2248,32 +2747,50 @@ class BinderView(QWidget):
         self.inventory.update_usage_badges()
 
     def refresh_page_minimap(self):
-        """Actualiza la tira de mini-pliegos con la ocupación actual de cartas por página."""
-        if not hasattr(self, "page_minimap") or not self.page_minimap:
-            return
+        """Actualiza la tira de mini-pliegos o páginas individuales (inferior o lateral izquierda)."""
         cards_dict = self._get_current_cards_dict(self.current_mode)
         page_counts = count_cards_by_page(cards_dict)
         cfg = BINDER_MODES.get(self.current_mode, BINDER_MODES["3x3"])
         slots_per_page = cfg["rows"] * cfg["cols"]
-        self.page_minimap.refresh(
-            self.current_spread_index,
+        single = self.is_single_page_mode()
+        active_idx = self.current_page_index if single else self.current_spread_index
+        target_minimap = self.side_page_minimap if (single and hasattr(self, "side_page_minimap")) else getattr(self, "page_minimap", None)
+        if not target_minimap:
+            return
+        target_minimap.refresh(
+            active_idx,
             page_counts,
             slots_per_page,
             page_move_mode=getattr(self, "move_pages_mode", False),
             selected_move_page=getattr(self, "_selected_move_page", None),
+            single_page_mode=single,
         )
 
     def jump_to_spread(self, target_spread_index: int):
-        """Salta directamente a un pliego del mini-mapa usando la animación 3D de giro de página."""
-        if target_spread_index < 0 or target_spread_index == self.current_spread_index:
+        """Salta directamente a un pliego o página del mini-mapa."""
+        if target_spread_index < 0:
             return
         if self._active_flip_overlay is not None or self._active_open_overlay is not None:
+            return
+        if self.is_single_page_mode():
+            if target_spread_index == self.current_page_index:
+                return
+            direction = 1 if target_spread_index > self.current_page_index else -1
+            self.current_page_index = target_spread_index
+            self.update_spread(direction=direction)
+            return
+        if target_spread_index == self.current_spread_index:
             return
         direction = 1 if target_spread_index > self.current_spread_index else -1
         self.current_spread_index = target_spread_index
         self.update_spread(direction=direction)
 
     def prev_spread(self):
+        if self.is_single_page_mode():
+            if self.current_page_index > 0:
+                self.current_page_index -= 1
+                self.update_spread(direction=-1)
+            return
         if self.current_spread_index > 0:
             self.current_spread_index -= 1
             self.update_spread(direction=-1)
@@ -2289,6 +2806,10 @@ class BinderView(QWidget):
         self.inventory.update_usage_badges()
         
     def next_spread(self):
+        if self.is_single_page_mode():
+            self.current_page_index += 1
+            self.update_spread(direction=1)
+            return
         self.current_spread_index += 1
         self.update_spread(direction=1)
 

@@ -1,11 +1,13 @@
 """Widgets visuales interactivos de las páginas y bolsillos del Binder."""
 
 from PyQt6.QtWidgets import (
-    QWidget, QLabel, QGridLayout, QPushButton, QApplication, QFrame,
-    QMenu, QWidgetAction, QColorDialog,
+    QWidget, QLabel, QGridLayout, QHBoxLayout, QPushButton, QApplication, QFrame,
+    QMenu, QWidgetAction, QColorDialog, QScrollArea,
 )
 from PyQt6.QtCore import Qt, QMimeData, QPoint, QPointF, QRect, QRectF, QTimer, pyqtSignal
 from PyQt6.QtGui import QDrag, QPainter, QPainterPath, QLinearGradient, QColor, QPen, QAction, QPalette, QFont
+
+from MyQtApp.config import load_settings
 
 from MyQtApp.session import SessionLocal
 from MyQtApp.models import Cartas
@@ -13,7 +15,11 @@ from MyQtApp.app.getImgs import get_pixmap_from_zip, get_webp_pixmap
 from MyQtApp.i18n import t, language_manager
 from MyQtApp.ui.CardWidget import CardZoomOverlay, VariantBadgeButton, LanguageBadgeLabel, InfoIconLabel
 from MyQtApp.ui.AdvancedCoverStudio import render_inside_cover_surface
-from MyQtApp.ui.BinderBookAnimations import CardSlideInOverlay
+from MyQtApp.ui.BinderBookAnimations import (
+    CardSlideInOverlay,
+    _paint_binder_board_background,
+    resolve_binder_palette,
+)
 from MyQtApp.ui.pixmap_cache import scale_cached_pixmap
 from MyQtApp.ui.toast import show_toast
 from MyQtApp.ui.binder.constants import PAGE_DRAG_MIME, SLEEVE_COLOR_PRESETS
@@ -127,12 +133,13 @@ class DraggableCardLabel(QLabel):
 
 
 class BinderSlot(QLabel):
-    def __init__(self, page_index, slot_index, parent=None, binder_view=None, slot_w=120, slot_h=170, card_w=110, card_h=160, binder_type="normal"):
+    def __init__(self, page_index, slot_index, parent=None, binder_view=None, slot_w=120, slot_h=170, card_w=110, card_h=160, binder_type="normal", single_page_mode=False):
         super().__init__(parent)
         self.page_index = page_index
         self.slot_index = slot_index
         self.binder_view = binder_view
         self.binder_type = "toploader" if binder_type == "toploader" else "normal"
+        self.single_page_mode = bool(single_page_mode)
         self.id_api = None
         self.nombre_archivo = None
         self.idioma = None
@@ -278,20 +285,37 @@ class BinderSlot(QLabel):
                 """)
         else:
             self.selected = False
-            empty_bg = "rgba(15, 23, 42, 0.05)" if is_light_page else "rgba(255, 255, 255, 0.05)"
-            empty_border = "rgba(15, 23, 42, 0.28)" if is_light_page else "rgba(255, 255, 255, 0.22)"
-            hover_bg = "rgba(244, 143, 177, 0.16)" if is_light_page else "rgba(255, 255, 255, 0.11)"
-            self.setStyleSheet(f"""
-                QLabel {{
-                    background-color: {empty_bg};
-                    border: 1.5px dashed {empty_border};
-                    border-radius: 7px;
-                }}
-                QLabel:hover {{
-                    background-color: {hover_bg};
-                    border: 1.5px dashed rgba(244, 143, 177, 0.85);
-                }}
-            """)
+            if getattr(self, "single_page_mode", False):
+                is_dark = bool(load_settings().get("tema_oscuro", False))
+                empty_bg = "rgba(255, 255, 255, 0.04)" if is_dark else "rgba(255, 255, 255, 0.48)"
+                empty_border = "rgba(244, 143, 177, 0.30)" if is_dark else "rgba(232, 142, 168, 0.52)"
+                hover_bg = "rgba(244, 143, 177, 0.14)" if is_dark else "rgba(255, 255, 255, 0.78)"
+                self.setStyleSheet(f"""
+                    QLabel {{
+                        background-color: {empty_bg};
+                        border: 1.5px dashed {empty_border};
+                        border-radius: 10px;
+                    }}
+                    QLabel:hover {{
+                        background-color: {hover_bg};
+                        border: 1.5px dashed #f56b7b;
+                    }}
+                """)
+            else:
+                empty_bg = "rgba(15, 23, 42, 0.05)" if is_light_page else "rgba(255, 255, 255, 0.05)"
+                empty_border = "rgba(15, 23, 42, 0.28)" if is_light_page else "rgba(255, 255, 255, 0.22)"
+                hover_bg = "rgba(244, 143, 177, 0.16)" if is_light_page else "rgba(255, 255, 255, 0.11)"
+                self.setStyleSheet(f"""
+                    QLabel {{
+                        background-color: {empty_bg};
+                        border: 1.5px dashed {empty_border};
+                        border-radius: 7px;
+                    }}
+                    QLabel:hover {{
+                        background-color: {hover_bg};
+                        border: 1.5px dashed rgba(244, 143, 177, 0.85);
+                    }}
+                """)
             self.clear()
 
     def _apply_scaled_pixmap(self):
@@ -740,19 +764,35 @@ class BinderSlot(QLabel):
 
     def enterEvent(self, event):
         self._is_hovered = True
-        if getattr(self, "binder_type", "normal") == "toploader":
+        if getattr(self, "binder_type", "normal") == "toploader" or getattr(self, "single_page_mode", False):
             self.update()
         super().enterEvent(event)
 
     def leaveEvent(self, event):
         self._is_hovered = False
-        if getattr(self, "binder_type", "normal") == "toploader":
+        if getattr(self, "binder_type", "normal") == "toploader" or getattr(self, "single_page_mode", False):
             self.update()
         super().leaveEvent(event)
 
     def paintEvent(self, event):
         if getattr(self, "binder_type", "normal") != "toploader":
             super().paintEvent(event)
+            if getattr(self, "single_page_mode", False) and not self.id_api:
+                painter = QPainter(self)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                is_dark = bool(load_settings().get("tema_oscuro", False))
+                if self._is_hovered:
+                    plus_col = QColor("#f56b7b")
+                else:
+                    plus_col = QColor(244, 143, 177, 155) if is_dark else QColor(232, 134, 162, 195)
+                pen = QPen(plus_col, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+                painter.setPen(pen)
+                cx = self.width() / 2.0
+                cy = self.height() / 2.0
+                arm = max(6.5, min(14.0, min(self.width(), self.height()) * 0.10))
+                painter.drawLine(QPointF(cx - arm, cy), QPointF(cx + arm, cy))
+                painter.drawLine(QPointF(cx, cy - arm), QPointF(cx, cy + arm))
+                painter.end()
             return
 
         rect = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
@@ -876,6 +916,8 @@ class BinderPage(QWidget):
         binder_type="normal",
         slot_spacing=10,
         page_margin=10,
+        single_page_mode=False,
+        binding_strip_w=0,
         parent=None,
     ):
         super().__init__(parent)
@@ -889,6 +931,8 @@ class BinderPage(QWidget):
         self.card_h = int(card_h)
         self.slot_spacing = int(slot_spacing)
         self.page_margin = int(page_margin)
+        self.single_page_mode = bool(single_page_mode)
+        self.binding_strip_w = int(binding_strip_w) if self.single_page_mode else 0
         self.is_left = is_left
         self.interior_color = interior_color or "#18181e"
         self.binder_type = "toploader" if binder_type == "toploader" else "normal"
@@ -902,7 +946,10 @@ class BinderPage(QWidget):
         self.grid_layout = QGridLayout(self)
         self.grid_layout.setSpacing(self.slot_spacing)
         self.grid_layout.setContentsMargins(
-            self.page_margin, self.page_margin, self.page_margin, self.page_margin
+            self.page_margin,
+            self.page_margin,
+            self.page_margin + self.binding_strip_w,
+            self.page_margin,
         )
 
         self.slots = []
@@ -919,6 +966,7 @@ class BinderPage(QWidget):
                     card_w=self.card_w,
                     card_h=self.card_h,
                     binder_type=self.binder_type,
+                    single_page_mode=self.single_page_mode,
                 )
                 self.grid_layout.addWidget(slot, r, c)
                 self.slots.append(slot)
@@ -933,7 +981,7 @@ class BinderPage(QWidget):
         self._refresh_move_handle_style()
 
     def _apply_page_fixed_size(self):
-        w = self.cols * self.slot_w + (self.cols - 1) * self.slot_spacing + 2 * self.page_margin
+        w = self.cols * self.slot_w + (self.cols - 1) * self.slot_spacing + 2 * self.page_margin + self.binding_strip_w
         h = self.rows * self.slot_h + (self.rows - 1) * self.slot_spacing + 2 * self.page_margin
         self.setFixedSize(w, h)
 
@@ -945,6 +993,7 @@ class BinderPage(QWidget):
         card_h: int,
         slot_spacing: int = 10,
         page_margin: int = 10,
+        binding_strip_w: int | None = None,
     ):
         """Redimensiona la hoja y todos sus bolsillos de forma responsiva."""
         self.slot_w = int(slot_w)
@@ -953,10 +1002,15 @@ class BinderPage(QWidget):
         self.card_h = int(card_h)
         self.slot_spacing = int(slot_spacing)
         self.page_margin = int(page_margin)
+        if binding_strip_w is not None and self.single_page_mode:
+            self.binding_strip_w = int(binding_strip_w)
 
         self.grid_layout.setSpacing(self.slot_spacing)
         self.grid_layout.setContentsMargins(
-            self.page_margin, self.page_margin, self.page_margin, self.page_margin
+            self.page_margin,
+            self.page_margin,
+            self.page_margin + self.binding_strip_w,
+            self.page_margin,
         )
         for slot in self.slots:
             slot.set_slot_dimensions(self.slot_w, self.slot_h, self.card_w, self.card_h)
@@ -1097,6 +1151,61 @@ class BinderPage(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
 
+        if getattr(self, "single_page_mode", False):
+            is_dark = bool(load_settings().get("tema_oscuro", False))
+            radius = 16.0
+            clip_path = QPainterPath()
+            clip_path.addRoundedRect(rect, radius, radius)
+
+            grad = QLinearGradient(rect.left(), rect.top(), rect.right(), rect.bottom())
+            if is_dark:
+                grad.setColorAt(0.0, QColor("#251e2c"))
+                grad.setColorAt(1.0, QColor("#1b1622"))
+                border_col = QColor(244, 143, 177, 56)
+                hatch_col = QColor(244, 143, 177, 44)
+                seam_col = QColor(244, 143, 177, 65)
+            else:
+                grad.setColorAt(0.0, QColor("#fcecf1"))
+                grad.setColorAt(1.0, QColor("#f9e1e9"))
+                border_col = QColor("#f2c8d5")
+                hatch_col = QColor(214, 128, 152, 68)
+                seam_col = QColor(214, 128, 152, 95)
+
+            painter.fillPath(clip_path, grad)
+
+            # Franja lateral muy sutil de encuadernación en el borde derecho
+            strip_w = max(0, int(self.binding_strip_w))
+            if strip_w >= 6:
+                painter.save()
+                painter.setClipPath(clip_path)
+                strip_x = rect.right() - strip_w
+                strip_bg = QColor(255, 255, 255, 10) if is_dark else QColor(235, 165, 185, 20)
+                painter.fillRect(QRectF(strip_x, rect.top(), strip_w + 1.0, rect.height()), strip_bg)
+
+                dot_pen = QPen(QColor(244, 143, 177, 45) if is_dark else QColor(214, 128, 152, 62), 1.1, Qt.PenStyle.DotLine)
+                painter.setPen(dot_pen)
+                painter.drawLine(QPointF(strip_x, rect.top() + 10.0), QPointF(strip_x, rect.bottom() - 10.0))
+                painter.restore()
+
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(border_col, 1.4))
+            painter.drawRoundedRect(rect, radius, radius)
+
+            if self._page_drop_hover:
+                painter.setBrush(QColor(56, 189, 248, 48))
+                painter.setPen(QPen(QColor("#38bdf8"), 3.0))
+                painter.drawRoundedRect(rect.adjusted(1.5, 1.5, -1.5, -1.5), radius, radius)
+            elif self._move_selected:
+                painter.setBrush(QColor(245, 158, 11, 26))
+                painter.setPen(QPen(QColor("#f59e0b"), 3.0))
+                painter.drawRoundedRect(rect.adjusted(1.5, 1.5, -1.5, -1.5), radius, radius)
+            elif self._move_mode:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(QColor(56, 189, 248, 150), 1.8, Qt.PenStyle.DashLine))
+                painter.drawRoundedRect(rect.adjusted(1.5, 1.5, -1.5, -1.5), radius, radius)
+            painter.end()
+            return
+
         # Base de hoja personalizable estilo Ultra PRO (negro mate por defecto o color elegido)
         base_col = QColor(self.interior_color)
         if not base_col.isValid():
@@ -1201,6 +1310,145 @@ class BinderPage(QWidget):
         if 0 <= slot_index < len(self.slots):
             return self.slots[slot_index]
         return None
+
+
+class SinglePageSheetFrame(QWidget):
+    """
+    Contenedor de Vista Zoom por página individual: renderiza exactamente media carpeta real
+    (borde de cuero con costura, grosor de hojas, color interior y anillas en el lomo)
+    respetando el tema, color de hojas y tipo (normal/toploader) configurados en el binder.
+    """
+
+    def __init__(
+        self,
+        design: str = "Charizard Fuego",
+        color: str = "auto",
+        interior_color: str | None = None,
+        binder_type: str = "normal",
+        is_left: bool = False,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+        self.design = design
+        self.color = color
+        self.interior_color = interior_color or "#18181e"
+        self.binder_type = "toploader" if binder_type == "toploader" else "normal"
+        self.is_left = bool(is_left)
+        self.base_color, self.spine_color, self.accent_color = resolve_binder_palette(design, color)
+        self.page_widget: BinderPage | None = None
+
+        self.sheet_layout = QHBoxLayout(self)
+        self.sheet_layout.setContentsMargins(66, 14, 66, 16)
+        self.sheet_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+    def set_page_widget(self, page_widget: BinderPage):
+        self.page_widget = page_widget
+        self.sheet_layout.addWidget(page_widget, 0, Qt.AlignmentFlag.AlignCenter)
+
+    def get_frame_rect(self) -> QRectF:
+        """Retorna el rectángulo visual de la media carpeta alrededor de la página."""
+        if self.page_widget is None or not self.page_widget.isVisible():
+            return QRectF()
+        pg = QRectF(self.page_widget.geometry())
+        outer_pad = 22.0
+        spine_pad = 22.0
+        if self.is_left:
+            return QRectF(pg.left() - outer_pad, pg.top() - 16.0, pg.width() + outer_pad + spine_pad, pg.height() + 34.0)
+        return QRectF(pg.left() - spine_pad, pg.top() - 16.0, pg.width() + outer_pad + spine_pad, pg.height() + 34.0)
+
+    def paintEvent(self, event):
+        if self.page_widget is None or not self.page_widget.isVisible():
+            return
+        pg = QRectF(self.page_widget.geometry())
+        outer_pad = 24.0
+        spine_pad = 22.0
+        half_w = pg.width() + outer_pad + spine_pad
+        full_h = pg.height() + 34.0
+        top_y = pg.top() - 16.0
+
+        if self.is_left:
+            # Página izquierda (pares: 2, 4, 6...): borde de cuero a la izquierda, lomo y anillas a la derecha
+            board_rect = QRectF(pg.left() - outer_pad, top_y, half_w * 2.0, full_h)
+            clip_rect = QRectF(pg.left() - outer_pad - 6.0, top_y - 4.0, half_w + 6.0, full_h + 12.0)
+        else:
+            # Página derecha (impares: 1, 3, 5...): lomo y anillas a la izquierda, borde de cuero a la derecha
+            board_rect = QRectF(pg.left() - spine_pad - half_w, top_y, half_w * 2.0, full_h)
+            clip_rect = QRectF(pg.left() - spine_pad, top_y - 4.0, half_w + 6.0, full_h + 12.0)
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setClipRect(clip_rect)
+        _paint_binder_board_background(
+            painter,
+            board_rect,
+            self.base_color,
+            self.spine_color,
+            self.accent_color,
+            draw_rings=True,
+            hover_corner=None,
+            interior_color=self.interior_color,
+            binder_type=self.binder_type,
+        )
+        painter.end()
+
+
+class FloatingSideNavButton(QPushButton):
+    """Botón circular flotante lateral (‹ / ›) para cambiar de página sin tapar cartas."""
+
+    def __init__(self, symbol: str, tooltip_text: str, parent=None):
+        super().__init__(symbol, parent)
+        self.setFixedSize(42, 42)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(tooltip_text)
+        self.apply_theme()
+
+    def apply_theme(self):
+        is_dark = bool(load_settings().get("tema_oscuro", False))
+        if is_dark:
+            self.setStyleSheet("""
+                QPushButton {
+                    background-color: rgba(30, 24, 42, 225);
+                    color: #f8fafc;
+                    font-size: 20px;
+                    font-weight: 700;
+                    border: 1.5px solid rgba(244, 143, 177, 0.45);
+                    border-radius: 21px;
+                    padding-bottom: 2px;
+                }
+                QPushButton:hover:enabled {
+                    background-color: #f56b7b;
+                    border-color: #fda4af;
+                    color: #ffffff;
+                }
+                QPushButton:disabled {
+                    background-color: rgba(30, 24, 42, 95);
+                    border-color: rgba(255, 255, 255, 0.10);
+                    color: rgba(255, 255, 255, 0.25);
+                }
+            """)
+        else:
+            self.setStyleSheet("""
+                QPushButton {
+                    background-color: rgba(255, 255, 255, 238);
+                    color: #5a2a3a;
+                    font-size: 20px;
+                    font-weight: 700;
+                    border: 1.5px solid #f2b8c3;
+                    border-radius: 21px;
+                    padding-bottom: 2px;
+                }
+                QPushButton:hover:enabled {
+                    background-color: #f56b7b;
+                    border-color: #d44854;
+                    color: #ffffff;
+                }
+                QPushButton:disabled {
+                    background-color: rgba(255, 255, 255, 130);
+                    border-color: rgba(242, 184, 195, 110);
+                    color: rgba(90, 42, 58, 70);
+                }
+            """)
 
 
 class BinderInsideCoverWidget(QFrame):

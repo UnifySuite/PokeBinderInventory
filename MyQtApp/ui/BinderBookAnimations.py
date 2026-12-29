@@ -3,7 +3,7 @@ import os
 from PyQt6.QtWidgets import QWidget, QHBoxLayout, QApplication, QSizePolicy
 from PyQt6.QtCore import (
     Qt, QRect, QRectF, QPoint, QPointF, QSize, QVariantAnimation,
-    QEasingCurve, pyqtSignal, QUrl, QMimeData
+    QPropertyAnimation, QEasingCurve, pyqtSignal, QUrl, QMimeData
 )
 from PyQt6.QtGui import (
     QPainter, QPainterPath, QColor, QLinearGradient, QRadialGradient,
@@ -1267,6 +1267,80 @@ class _SpreadMinimapPill(QWidget):
 _MINIMAP_PAGE_MIME = "application/x-pokebinder-page"
 
 
+class _SinglePageMinimapPill(QWidget):
+    """Miniatura compacta de una página individual (1, 2, 3...) para el modo Vista páginas."""
+    clicked = pyqtSignal(int)
+
+    def __init__(self, page_idx: int, fill_ratio: float, is_active: bool, parent=None):
+        super().__init__(parent)
+        self.page_idx = int(page_idx)
+        self.fill_ratio = max(0.0, min(1.0, float(fill_ratio)))
+        self.is_active = bool(is_active)
+        self._hovered = False
+
+        self.setFixedSize(44, 30)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(f"Ir a página {self.page_idx + 1}")
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.page_idx)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(0.8, 0.8, self.width() - 1.6, self.height() - 1.6)
+
+        if self.is_active:
+            bg = QColor("#f56b7b")
+            border = QColor("#d44854")
+            txt_color = QColor("#ffffff")
+        elif self._hovered:
+            bg = QColor("#ffdfe6")
+            border = QColor("#f56b7b")
+            txt_color = QColor("#5a2a3a")
+        else:
+            bg = QColor("#ffffff")
+            border = QColor("#f2b8c3")
+            txt_color = QColor("#5a2a3a")
+
+        painter.setBrush(bg)
+        painter.setPen(QPen(border, 1.4 if self.is_active else 1.0))
+        painter.drawRoundedRect(rect, 7.0, 7.0)
+
+        painter.setPen(txt_color)
+        font = painter.font()
+        font.setPointSize(9)
+        font.setBold(self.is_active)
+        painter.setFont(font)
+        painter.drawText(QRectF(2, 2, self.width() - 4, 17), Qt.AlignmentFlag.AlignCenter, str(self.page_idx + 1))
+
+        bar_y = self.height() - 6.0
+        bar_w = self.width() - 10.0
+        bx = 5.0
+        track_color = QColor(255, 255, 255, 75) if self.is_active else QColor("#f3d5dc")
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(track_color)
+        painter.drawRoundedRect(QRectF(bx, bar_y, bar_w, 3.0), 1.5, 1.5)
+        if self.fill_ratio > 0.0:
+            fill_color = QColor("#fef08a") if self.is_active else QColor("#f56b7b")
+            painter.setBrush(fill_color)
+            painter.drawRoundedRect(QRectF(bx, bar_y, max(3.0, bar_w * self.fill_ratio), 3.0), 1.5, 1.5)
+
+
 class _SinglePageMovePill(QWidget):
     """Miniatura individual de una hoja (H1, H2, ...) para arrastrar o intercambiar hojas en modo Mover."""
     clicked = pyqtSignal(int)
@@ -1418,30 +1492,77 @@ class BinderPageMinimap(QWidget):
     page_swap_requested = pyqtSignal(int, int)
     page_move_clicked = pyqtSignal(int)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, orientation: str = "horizontal"):
         super().__init__(parent)
-        self.setFixedHeight(34)
+        self._is_vertical = str(orientation).lower() == "vertical"
+        from PyQt6.QtWidgets import QScrollArea, QVBoxLayout
 
-        from PyQt6.QtWidgets import QScrollArea
         outer = QHBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(6)
+        outer.setSpacing(0)
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.scroll.setFixedHeight(32)
-        self.scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.scroll.setStyleSheet("""
+            QScrollArea { background: transparent; border: none; }
+            QScrollArea > QWidget > QWidget { background: transparent; }
+        """)
 
         self._container = QWidget()
         self._container.setStyleSheet("background: transparent;")
-        self._pills_layout = QHBoxLayout(self._container)
-        self._pills_layout.setContentsMargins(2, 2, 2, 2)
-        self._pills_layout.setSpacing(5)
-        self._pills_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.scroll.setWidget(self._container)
 
+        if self._is_vertical:
+            self.setFixedWidth(60)
+            self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            self.setObjectName("BinderSidePageRail")
+            self.setStyleSheet("""
+                QWidget#BinderSidePageRail {
+                    background-color: rgba(255, 240, 245, 165);
+                    border: 1px solid rgba(242, 184, 195, 140);
+                    border-radius: 14px;
+                }
+            """)
+            self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self._pills_layout = QVBoxLayout(self._container)
+            self._pills_layout.setContentsMargins(4, 10, 4, 10)
+            self._pills_layout.setSpacing(6)
+            self._pills_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignHCenter)
+        else:
+            self.setFixedHeight(46)
+            self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.scroll.setFixedHeight(44)
+            self.scroll.setStyleSheet("""
+                QScrollArea { background: transparent; border: none; }
+                QScrollArea > QWidget > QWidget { background: transparent; }
+                QScrollBar:horizontal {
+                    height: 6px;
+                    background: transparent;
+                    margin: 0px 12px 0px 12px;
+                }
+                QScrollBar::handle:horizontal {
+                    background: rgba(244, 114, 150, 150);
+                    min-width: 36px;
+                    border-radius: 3px;
+                }
+                QScrollBar::handle:horizontal:hover {
+                    background: rgba(244, 114, 150, 225);
+                }
+                QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+                    width: 0px;
+                    height: 0px;
+                }
+                QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+                    background: transparent;
+                }
+            """)
+            self._pills_layout = QHBoxLayout(self._container)
+            self._pills_layout.setContentsMargins(6, 2, 6, 8)
+            self._pills_layout.setSpacing(5)
+            self._pills_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.scroll.setWidget(self._container)
         outer.addWidget(self.scroll, 1)
 
     def refresh(
@@ -1451,18 +1572,25 @@ class BinderPageMinimap(QWidget):
         slots_per_page: int,
         page_move_mode: bool = False,
         selected_move_page: int | None = None,
+        single_page_mode: bool = False,
     ):
         """Reconstruye las miniaturas de pliegos u hojas individuales según ocupación actual."""
         while self._pills_layout.count():
             item = self._pills_layout.takeAt(0)
             if item and item.widget():
-                item.widget().deleteLater()
+                w = item.widget()
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
 
         max_occupied_page = max(page_counts.keys()) if page_counts else 0
         denom = max(1, int(slots_per_page))
 
         if page_move_mode:
-            visible_pages = {0} if current_spread <= 0 else {current_spread * 2 - 1, current_spread * 2}
+            if single_page_mode:
+                visible_pages = {max(0, int(current_spread))}
+            else:
+                visible_pages = {0} if current_spread <= 0 else {current_spread * 2 - 1, current_spread * 2}
             total_pages = max(12, max_occupied_page + 4, max(visible_pages) + 2)
             active_pill = None
             for p_idx in range(total_pages):
@@ -1479,7 +1607,28 @@ class BinderPageMinimap(QWidget):
                 if p_idx in visible_pages and active_pill is None:
                     active_pill = pill
             if active_pill is not None:
-                self.scroll.ensureWidgetVisible(active_pill, 40, 0)
+                if self._is_vertical:
+                    self.scroll.ensureWidgetVisible(active_pill, 0, 32)
+                else:
+                    self.scroll.ensureWidgetVisible(active_pill, 40, 0)
+            return
+
+        if single_page_mode:
+            cur_p = max(0, int(current_spread))
+            total_pages = max(10, cur_p + 3, max_occupied_page + 3)
+            active_pill = None
+            for p_idx in range(total_pages):
+                ratio = page_counts.get(p_idx, 0) / denom
+                pill = _SinglePageMinimapPill(p_idx, ratio, is_active=(p_idx == cur_p))
+                pill.clicked.connect(self.spread_selected.emit)
+                self._pills_layout.addWidget(pill)
+                if p_idx == cur_p:
+                    active_pill = pill
+            if active_pill is not None:
+                if self._is_vertical:
+                    self.scroll.ensureWidgetVisible(active_pill, 0, 32)
+                else:
+                    self.scroll.ensureWidgetVisible(active_pill, 40, 0)
             return
 
         max_occupied_spread = 0 if max_occupied_page == 0 else (max_occupied_page + 1) // 2
@@ -1501,5 +1650,254 @@ class BinderPageMinimap(QWidget):
             if s_idx == current_spread:
                 active_pill = pill
 
+        # Si el modo es mover hojas...
         if active_pill is not None:
             self.scroll.ensureWidgetVisible(active_pill, 40, 0)
+
+
+class BinderViewZoomOverlay(QWidget):
+    """
+    Animación fluida de zoom entre Vista carpeta (2 páginas) y Vista páginas (zoom 1 página):
+      - zoom_in=True  (carpeta -> páginas): la página objetivo crece suavemente desde su
+        posición exacta dentro de la carpeta abierta hasta su rectángulo ampliado final.
+      - zoom_in=False (páginas -> carpeta): la página ampliada se aleja suavemente hasta
+        encajar en su posición exacta dentro de la carpeta abierta de 2 páginas.
+    """
+    animation_finished = pyqtSignal()
+
+    def __init__(
+        self,
+        parent: QWidget,
+        bg_from_pix: QPixmap,
+        bg_to_pix: QPixmap,
+        zoom_pix: QPixmap,
+        start_rect: QRectF,
+        end_rect: QRectF,
+        zoom_in: bool = True,
+        clip_from_rect: QRectF | None = None,
+        clip_to_rect: QRectF | None = None,
+    ):
+        super().__init__(parent)
+        self.setGeometry(parent.rect())
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+
+        self.bg_from_pix = bg_from_pix
+        self.bg_to_pix = bg_to_pix
+        self.zoom_pix = zoom_pix
+        self.start_rect = QRectF(start_rect)
+        self.end_rect = QRectF(end_rect)
+        self.zoom_in = bool(zoom_in)
+        self.clip_from_rect = QRectF(clip_from_rect) if clip_from_rect is not None else None
+        self.clip_to_rect = QRectF(clip_to_rect) if clip_to_rect is not None else None
+        self._progress = 0.0
+        self._finished = False
+
+        self.show()
+        self.raise_()
+
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(scale_anim_duration(320, min_ms=140))
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self._anim.valueChanged.connect(self._on_tick)
+        self._anim.finished.connect(self._on_done)
+        self._anim.start()
+
+    def _on_tick(self, val):
+        if self._finished:
+            return
+        self._progress = float(val)
+        self.update()
+
+    def _on_done(self):
+        if self._finished:
+            return
+        self._finished = True
+        self.animation_finished.emit()
+        self.hide()
+        self.deleteLater()
+
+    def cancel(self):
+        if self._finished:
+            return
+        self._finished = True
+        try:
+            if self._anim is not None:
+                self._anim.blockSignals(True)
+                self._anim.stop()
+        except Exception:
+            pass
+        self.hide()
+        self.deleteLater()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        t = max(0.0, min(1.0, self._progress))
+
+        # 1. Cross-fade limpio solo del fondo/chrome (SIN binder fantasma detrás)
+        if self.bg_from_pix and not self.bg_from_pix.isNull():
+            painter.drawPixmap(self.rect(), self.bg_from_pix)
+        if self.bg_to_pix and not self.bg_to_pix.isNull():
+            painter.save()
+            painter.setOpacity(t)
+            painter.drawPixmap(self.rect(), self.bg_to_pix)
+            painter.restore()
+
+        # 2. Interpolación fluida del rectángulo completo del binder haciendo zoom in / zoom out
+        cur_r = QRectF(
+            self.start_rect.x() + (self.end_rect.x() - self.start_rect.x()) * t,
+            self.start_rect.y() + (self.end_rect.y() - self.start_rect.y()) * t,
+            self.start_rect.width() + (self.end_rect.width() - self.start_rect.width()) * t,
+            self.start_rect.height() + (self.end_rect.height() - self.start_rect.height()) * t,
+        )
+
+        painter.save()
+        if self.clip_from_rect is not None and self.clip_to_rect is not None:
+            cur_clip = QRectF(
+                self.clip_from_rect.x() + (self.clip_to_rect.x() - self.clip_from_rect.x()) * t,
+                self.clip_from_rect.y() + (self.clip_to_rect.y() - self.clip_from_rect.y()) * t,
+                self.clip_from_rect.width() + (self.clip_to_rect.width() - self.clip_from_rect.width()) * t,
+                self.clip_from_rect.height() + (self.clip_to_rect.height() - self.clip_from_rect.height()) * t,
+            )
+            painter.setClipRect(cur_clip)
+        elif self.clip_to_rect is not None:
+            painter.setClipRect(self.clip_to_rect)
+
+        # Sombra sutil durante el vuelo (pico a mitad de la transición)
+        shadow_alpha = int(42 * math.sin(t * math.pi))
+        if shadow_alpha > 2:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(15, 10, 20, shadow_alpha))
+            painter.drawRoundedRect(cur_r.adjusted(4, 6, 4, 8), 14.0, 14.0)
+
+        # 3. Binder completo en zoom al 100% de opacidad hasta aterrizar exacto sobre la vista real
+        if self.zoom_pix and not self.zoom_pix.isNull():
+            painter.drawPixmap(cur_r, self.zoom_pix, QRectF(self.zoom_pix.rect()))
+        painter.restore()
+
+        painter.end()
+
+
+class ZoomedSpreadViewport(QWidget):
+    """Viewport con recorte automático que muestra el BinderSpreadFrame completo ampliado y enfocado en una hoja."""
+
+    pan_finished = pyqtSignal()
+
+    def __init__(
+        self,
+        spread_frame: BinderSpreadFrame,
+        page_left: QWidget,
+        page_right: QWidget,
+        spread_index: int = 0,
+        focus_side: str = "right",
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.spread_frame = spread_frame
+        self.page_left = page_left
+        self.page_right = page_right
+        self.spread_index = int(spread_index)
+        self.focus_side = "left" if focus_side == "left" else "right"
+        self._pan_anim = None
+
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.spread_frame.setParent(self)
+        self.spread_frame.show()
+
+    def _compute_target_pos(self, side: str | None = None) -> QPoint:
+        target_side = side if side in ("left", "right") else self.focus_side
+
+        def _page_dim(w: QWidget | None) -> tuple[int, int]:
+            if w is None:
+                return (300, 420)
+            sh = w.sizeHint()
+            mw = w.minimumWidth()
+            mh = w.minimumHeight()
+            pw = max(100, mw, sh.width(), w.width() if mw > 0 else 0)
+            ph = max(100, mh, sh.height(), w.height() if mh > 0 else 0)
+            return (pw, ph)
+
+        lw, lh = _page_dim(self.page_left)
+        rw, rh = _page_dim(self.page_right)
+        lay = getattr(self.spread_frame, "spread_layout", None) or self.spread_frame.layout()
+        if lay is not None:
+            m = lay.contentsMargins()
+            sp = max(0, lay.spacing())
+            sw = m.left() + lw + sp + rw + m.right()
+            sh = m.top() + max(lh, rh) + m.bottom()
+        else:
+            hint = self.spread_frame.sizeHint()
+            sw = max(200, hint.width())
+            sh = max(200, hint.height())
+
+        if self.spread_frame.width() != sw or self.spread_frame.height() != sh:
+            self.spread_frame.setFixedSize(sw, sh)
+        if lay is not None:
+            lay.activate()
+
+        vw = max(1, self.width())
+        vh = max(1, self.height())
+        y = (vh - sh) // 2
+
+        target_page = self.page_left if target_side == "left" else self.page_right
+        if target_page is not None and target_page.width() > 20:
+            page_tl = target_page.mapTo(self.spread_frame, QPoint(0, 0))
+            page_cx = page_tl.x() + target_page.width() * 0.5
+        else:
+            page_cx = sw * (0.25 if target_side == "left" else 0.75)
+
+        x = int(round(vw * 0.5 - page_cx))
+        return QPoint(x, y)
+
+    def sync_layout(self, animate: bool = False):
+        target_pos = self._compute_target_pos(self.focus_side)
+        if not animate or self.width() < 20 or self.height() < 20:
+            self.cancel_pan()
+            self.spread_frame.move(target_pos)
+            return
+
+        cur_pos = self.spread_frame.pos()
+        if cur_pos == target_pos:
+            self.pan_finished.emit()
+            return
+
+        self.cancel_pan()
+        anim = QPropertyAnimation(self.spread_frame, b"pos", self)
+        anim.setDuration(scale_anim_duration(270, min_ms=110))
+        anim.setStartValue(cur_pos)
+        anim.setEndValue(target_pos)
+        anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+
+        def _done():
+            if self._pan_anim is anim:
+                self._pan_anim = None
+            self.pan_finished.emit()
+
+        anim.finished.connect(_done)
+        self._pan_anim = anim
+        anim.start()
+
+    def pan_to_side(self, side: str, animate: bool = True):
+        self.focus_side = "left" if side == "left" else "right"
+        self.sync_layout(animate=animate)
+
+    def cancel_pan(self):
+        if self._pan_anim is not None:
+            try:
+                self._pan_anim.blockSignals(True)
+                self._pan_anim.stop()
+            except Exception:
+                pass
+            self._pan_anim = None
+
+    def set_drag_turn_enabled(self, enabled: bool):
+        if self.spread_frame and hasattr(self.spread_frame, "set_drag_turn_enabled"):
+            self.spread_frame.set_drag_turn_enabled(enabled)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.sync_layout(animate=False)

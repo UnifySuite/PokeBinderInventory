@@ -24,6 +24,7 @@ DEFAULT_SETTINGS = {
     "tcgmatch_api_key": "",
     "moneda": "USD",
     "idiomas_cartas_opcionales": [],
+    "binder_view_mode": "carpeta",
 }
 
 BASE_CARD_LANGUAGES: tuple[str, ...] = ("es", "en", "ja", "zh-cn", "zh")

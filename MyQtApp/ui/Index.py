@@ -290,6 +290,7 @@ class MainWindow(QWidget):
         self.btn_asignar_col = BotonConSonido(t("Asignar"))
         self.btn_quitar_col = BotonConSonido(t("Quitar"))
         self.btn_eliminar = BotonConSonido(t("Eliminar"))
+        self.btn_quitar_binder = BotonConSonido(t("Quitar"))
         self.btn_vaciar = BotonConSonido(t("Vaciar"))
 
         for btn in (
@@ -298,6 +299,7 @@ class MainWindow(QWidget):
             self.btn_asignar_col,
             self.btn_quitar_col,
             self.btn_eliminar,
+            self.btn_quitar_binder,
             self.btn_vaciar,
         ):
             btn.setFixedHeight(40)
@@ -305,6 +307,27 @@ class MainWindow(QWidget):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setProperty("class", "ActionSecondary")
             bottom_layout.addWidget(btn, 0, Qt.AlignmentFlag.AlignRight)
+
+        self.btn_quitar_binder.setEnabled(False)
+        self.btn_quitar_binder.setStyleSheet("""
+            QPushButton {
+                background-color: #ef4444;
+                color: #ffffff;
+                border: 2px solid #dc2626;
+                border-radius: 12px;
+                font-weight: 700;
+                padding: 4px 18px;
+            }
+            QPushButton:hover:enabled {
+                background-color: #dc2626;
+                border-color: #b91c1c;
+            }
+            QPushButton:disabled {
+                background-color: #e2e8f0;
+                color: #94a3b8;
+                border: 2px solid #cbd5e1;
+            }
+        """)
 
         self.btn_asignar_col.setStyleSheet("""
             QPushButton {
@@ -381,6 +404,7 @@ class MainWindow(QWidget):
         self.btn_asignar_col.clicked.connect(lambda: self.paginas.widget(2).asignar_cartas_a_coleccion())
         self.btn_quitar_col.clicked.connect(lambda: self.paginas.widget(2).quitar_cartas_de_coleccion())
         self.btn_eliminar.clicked.connect(self.eliminar_cartas)
+        self.btn_quitar_binder.clicked.connect(self.quitar_cartas_binder)
         self.btn_vaciar.clicked.connect(self.vaciar_binder)
         inv_view = self.paginas.widget(2)
         if hasattr(inv_view, "pending_qty_changes_changed"):
@@ -407,6 +431,8 @@ class MainWindow(QWidget):
             binder_view.open_binder_in_print_requested.connect(self.abrir_binder_en_print)
         if hasattr(binder_view, 'inside_binder_changed'):
             binder_view.inside_binder_changed.connect(self.on_binder_inside_changed)
+        if hasattr(binder_view, 'selection_count_changed'):
+            binder_view.selection_count_changed.connect(self.on_binder_selection_changed)
 
         mazos_view = self.paginas.widget(3)
         if hasattr(mazos_view, 'open_deck_in_print_requested'):
@@ -444,6 +470,10 @@ class MainWindow(QWidget):
         if hasattr(self, "btn_guardar_cantidades"):
             self.btn_guardar_cantidades.setText(t("Guardar"))
         self.btn_eliminar.setText(t("Eliminar"))
+        if hasattr(self, "btn_quitar_binder"):
+            binder_w = self.paginas.widget(1) if hasattr(self, "paginas") else None
+            sel_cnt = len(binder_w.get_selected_slots()) if binder_w and hasattr(binder_w, "get_selected_slots") else 0
+            self.btn_quitar_binder.setText(f"{t('Quitar')} ({sel_cnt})" if sel_cnt > 0 else t("Quitar"))
         self.btn_vaciar.setText(t("Vaciar"))
         self.btn_salir.setText(t("Salir"))
 
@@ -704,9 +734,27 @@ class MainWindow(QWidget):
                 btn.style().polish(btn)
 
     def on_binder_inside_changed(self, is_inside: bool):
-        """Actualiza la visibilidad de Vaciar según si estamos dentro o fuera de una carpeta."""
+        """Actualiza la visibilidad de Quitar y Vaciar según si estamos dentro o fuera de una carpeta."""
         if self.paginas.currentIndex() == 1:
             self.btn_vaciar.setVisible(is_inside)
+            if hasattr(self, "btn_quitar_binder"):
+                self.btn_quitar_binder.setVisible(is_inside)
+
+    def on_binder_selection_changed(self, count: int):
+        """Actualiza texto y estado habilitado del botón Quitar junto a Vaciar."""
+        if not hasattr(self, "btn_quitar_binder"):
+            return
+        if count > 0:
+            self.btn_quitar_binder.setText(f"{t('Quitar')} ({count})")
+            self.btn_quitar_binder.setEnabled(True)
+        else:
+            self.btn_quitar_binder.setText(t("Quitar"))
+            self.btn_quitar_binder.setEnabled(False)
+
+    def quitar_cartas_binder(self):
+        binder = self.paginas.widget(1)
+        if hasattr(binder, "quitar_cartas_seleccionadas"):
+            binder.quitar_cartas_seleccionadas()
 
     def _cambiar_vista_cartas(self, mode: str):
         """Alterna entre vista en imágenes ('grid') y vista en lista ('list') en Buscar y Colecciones (Issue #58)."""
@@ -753,6 +801,8 @@ class MainWindow(QWidget):
                 if hasattr(binder_w, 'is_inside_binder'):
                     is_inside_binder = binder_w.is_inside_binder()
             self.btn_vaciar.setVisible(is_inside_binder)
+            if hasattr(self, "btn_quitar_binder"):
+                self.btn_quitar_binder.setVisible(is_inside_binder)
 
             if hasattr(self, 'variant_legend_sidebar') and self.variant_legend_sidebar:
                 self.variant_legend_sidebar.setVisible(indice in (0, 1, 2))

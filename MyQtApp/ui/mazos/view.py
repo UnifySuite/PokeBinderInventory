@@ -705,7 +705,8 @@ class MazosView(QWidget):
 
             txt = self.col_search.text().strip().lower()
             if txt:
-                q = q.filter(Cartas.nombre.ilike(f"%{txt}%"))
+                from MyQtApp.app.pokemon_generations import build_card_name_search_filter
+                q = q.filter(build_card_name_search_filter(txt, Cartas))
 
             if self.col_coleccion_activa:
                 q = q.filter(UsuarioCarta.categoria == self.col_coleccion_activa)

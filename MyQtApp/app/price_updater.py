@@ -216,8 +216,9 @@ def _resolve_canonical_en_meta(
     card_name: str | None = None,
     set_name: str | None = None,
     number: str | None = None,
+    idioma: str | None = "en",
 ) -> tuple[str | None, str | None, str | None]:
-    """Busca metadatos canónicos en inglés en la BD local para mejorar precisión multi-API."""
+    """Busca metadatos canónicos en la BD local (solo usa fila 'en' para idiomas occidentales)."""
     need_name = not card_name
     need_set = not set_name or set_name in ("TCGDex", "N/A")
     need_num = not number or number == "N/A"
@@ -225,20 +226,29 @@ def _resolve_canonical_en_meta(
     if not id_api:
         return card_name, set_name, number
 
+    lang_code = normalize_lang_code(idioma or "en")
+    is_western = lang_code in ("en", "es", "fr", "pt")
+
     session = SessionLocal()
     try:
-        row = session.query(Cartas.nombre, Cartas.set_name, Cartas.number).filter(
-            Cartas.id_api == id_api,
-            Cartas.idioma == "en",
-        ).first()
-        if not row:
+        if is_western:
             row = session.query(Cartas.nombre, Cartas.set_name, Cartas.number).filter(
                 Cartas.id_api == id_api,
+                Cartas.idioma == "en",
+            ).first()
+            if not row:
+                row = session.query(Cartas.nombre, Cartas.set_name, Cartas.number).filter(
+                    Cartas.id_api == id_api,
+                    Cartas.idioma == lang_code,
+                ).first()
+        else:
+            row = session.query(Cartas.nombre, Cartas.set_name, Cartas.number).filter(
+                Cartas.id_api == id_api,
+                Cartas.idioma == lang_code,
             ).first()
         if row:
             db_name, db_set, db_num = row
-            # Preferimos el nombre/set en inglés si la BD tiene fila en 'en'
-            if db_name:
+            if db_name and (is_western or need_name):
                 card_name = db_name
             if db_set and db_set not in ("TCGDex", "N/A"):
                 set_name = db_set
@@ -1102,20 +1112,23 @@ def fetch_multi_api_prices(
     def _cancelled() -> bool:
         return bool(cancel_check and cancel_check())
 
+    lang_norm = normalize_lang_code(idioma or "en")
+    is_western = lang_norm in ("en", "es", "fr", "pt")
+
     card_name, set_name, number = _resolve_canonical_en_meta(
-        id_api, card_name=card_name, set_name=set_name, number=number
+        id_api, card_name=card_name, set_name=set_name, number=number, idioma=lang_norm
     )
     set_id_hint = id_api.split("-", 1)[0] if "-" in id_api else None
 
     precios = {}
 
-    # 1. Ejecutar TCGdex + PokemonTCG primero para resolver metadatos reales si faltaba set_name (ej. 'TCGDex')
+    # 1. Ejecutar TCGdex + PokemonTCG (este último solo para sets occidentales)
     with ThreadPoolExecutor(max_workers=2) as meta_pool:
         fut_tcgdex = meta_pool.submit(_fetch_tcgdex_card, id_api, idioma, _cancelled)
-        fut_ptcg = meta_pool.submit(_fetch_pokemontcg_card, id_api, _cancelled)
+        fut_ptcg = meta_pool.submit(_fetch_pokemontcg_card, id_api, _cancelled) if is_western else None
 
         tcgdex_data, tcgdex_prices = fut_tcgdex.result()
-        ptcg_data, ptcg_price = fut_ptcg.result()
+        ptcg_data, ptcg_price = fut_ptcg.result() if fut_ptcg is not None else (None, None)
 
     if tcgdex_prices:
         precios.update(tcgdex_prices)

@@ -812,6 +812,7 @@ class CardZoomOverlay(QWidget):
             parent=None,
         )
         self.hd_thread.image_loaded.connect(self._on_hd_loaded)
+        self.hd_thread.finished.connect(self._on_hd_finished)
         _track_detached_thread(self.hd_thread)
         self.hd_thread.start()
 
@@ -1037,12 +1038,24 @@ class CardZoomOverlay(QWidget):
                     variante=variante,
                 )
 
-    def _on_hd_loaded(self, hd_pixmap: QPixmap, returned_id_api: str):
-        if self._closing or returned_id_api != self._current_id_api or hd_pixmap.isNull():
+    def _on_hd_loaded(self, hd_image, returned_id_api: str):
+        if self._closing or returned_id_api != self._current_id_api or hd_image is None:
+            return
+        if isinstance(hd_image, QImage):
+            if hd_image.isNull():
+                return
+            hd_pixmap = QPixmap.fromImage(hd_image)
+        else:
+            hd_pixmap = hd_image
+        if not hd_pixmap or hd_pixmap.isNull():
             return
 
         self.card_3d.set_front_pixmap(hd_pixmap, is_hd=True)
         if hasattr(self, "lbl_loading"):
+            self.lbl_loading.hide()
+
+    def _on_hd_finished(self):
+        if not self._closing and hasattr(self, "lbl_loading"):
             self.lbl_loading.hide()
 
     def mousePressEvent(self, event):

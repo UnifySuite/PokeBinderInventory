@@ -710,10 +710,11 @@ class PrintView(QWidget):
                     qty = 1
                     card_search = linea
 
-                carta = self.session.query(Cartas).filter(Cartas.nombre.ilike(f"%{card_search}%")).first()
+                from MyQtApp.app.pokemon_generations import build_card_name_search_filter
+                carta = self.session.query(Cartas).filter(build_card_name_search_filter(card_search, Cartas)).first()
                 if not carta:
                     first_word = card_search.split()[0]
-                    carta = self.session.query(Cartas).filter(Cartas.nombre.ilike(f"%{first_word}%")).first()
+                    carta = self.session.query(Cartas).filter(build_card_name_search_filter(first_word, Cartas)).first()
 
                 if carta:
                     self.agregar_carta_a_cola({

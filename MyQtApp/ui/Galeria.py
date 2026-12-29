@@ -27,7 +27,12 @@ from sqlalchemy import Integer, cast, func
 from ..session import SessionLocal
 from ..models import Cartas  # tu modelo SQLAlchemy
 
-from MyQtApp.config import SOUNDS_DIR, normalize_variant_name, parse_card_variants
+from MyQtApp.config import (
+    SOUNDS_DIR,
+    get_enabled_card_languages,
+    normalize_variant_name,
+    parse_card_variants,
+)
 from MyQtApp.i18n import t, language_manager
 
 _SHADOWED_ALIAS_IDS: set[int] | None = None
@@ -213,14 +218,7 @@ class GaleriaCartas(QWidget):
         # Filtro de Idioma
         self.combo_idioma = QComboBox()
         self.combo_idioma.setProperty("class", "FilterCombo")
-        self.combo_idioma.addItem(f"{t('Idioma')}: {t('Todos')}", None)
-        self.combo_idioma.addItem("Español 🇪🇸", "es")
-        self.combo_idioma.addItem("English 🇬🇧", "en")
-        self.combo_idioma.addItem("日本語 🇯🇵", "ja")
-        self.combo_idioma.addItem("Français 🇫🇷", "fr")
-        self.combo_idioma.addItem("Português 🇵🇹", "pt")
-        self.combo_idioma.addItem("简体中文 🇨🇳", "zh-cn")
-        self.combo_idioma.addItem("繁體中文 🇹🇼", "zh")
+        self._populate_idioma_combo()
         self.combo_idioma.currentIndexChanged.connect(self.reset_page_and_actualizar)
         row2.addWidget(self.combo_idioma, stretch=1)
 
@@ -330,6 +328,36 @@ class GaleriaCartas(QWidget):
         self.actualizar_total_cartas()
         self.actualizar_galeria()
         language_manager.language_changed.connect(self.retranslate_ui)
+        language_manager.card_languages_changed.connect(self._on_card_languages_changed)
+
+    def _populate_idioma_combo(self):
+        prev_lang = self.combo_idioma.currentData() if self.combo_idioma.count() > 0 else None
+        enabled_langs = set(get_enabled_card_languages())
+        all_options = [
+            ("Español 🇪🇸", "es"),
+            ("English 🇬🇧", "en"),
+            ("日本語 🇯🇵", "ja"),
+            ("Français 🇫🇷", "fr"),
+            ("Português 🇵🇹", "pt"),
+            ("简体中文 🇨🇳", "zh-cn"),
+            ("繁體中文 🇹🇼", "zh"),
+        ]
+        self.combo_idioma.blockSignals(True)
+        self.combo_idioma.clear()
+        self.combo_idioma.addItem(f"{t('Idioma')}: {t('Todos')}", None)
+        for label, code in all_options:
+            if code in enabled_langs:
+                self.combo_idioma.addItem(label, code)
+        if prev_lang:
+            idx = self.combo_idioma.findData(prev_lang)
+            self.combo_idioma.setCurrentIndex(idx if idx >= 0 else 0)
+        else:
+            self.combo_idioma.setCurrentIndex(0)
+        self.combo_idioma.blockSignals(False)
+
+    def _on_card_languages_changed(self, _enabled_optional=None):
+        self._populate_idioma_combo()
+        self.reset_page_and_actualizar()
 
     def cargar_filtros(self):
         curr_lang = language_manager.current_language
@@ -400,12 +428,9 @@ class GaleriaCartas(QWidget):
         selected_lang = self.combo_idioma.currentData()
         if selected_lang:
             return self.session.query(Cartas).filter(Cartas.idioma == selected_lang)
-        
-        curr_lang = language_manager.current_language
-        q = self.session.query(Cartas).filter(Cartas.idioma == curr_lang)
-        if q.count() == 0:
-            q = self.session.query(Cartas)
-        return q
+
+        enabled_langs = get_enabled_card_languages()
+        return self.session.query(Cartas).filter(Cartas.idioma.in_(enabled_langs))
 
     def _build_filtered_query(self):
         query = self._build_language_query()
@@ -605,18 +630,19 @@ class GaleriaCartas(QWidget):
                     carta.id_api, carta.nombre, card_lang, size=size, allow_lang_fallback=False, variante=variante
                 )
 
-                # 2. Si no existe en ese idioma exacto, buscar fallback local y encolar descarga .webp
+                # 2. Si no existe en ese idioma exacto, buscar fallback local (solo sets occidentales compatibles) y encolar descarga .webp
                 if not pix:
                     needs_download = True
-                    pix = get_webp_pixmap(
-                        carta.id_api, carta.nombre, card_lang, size=size, allow_lang_fallback=True, variante=variante
-                    )
-                if not pix:
-                    pix = get_pixmap_from_zip(nombre_archivo, size=size, id_api=carta.id_api)
-                if not pix:
-                    ruta_alt = os.path.join(self.path_imagenes, f"{nombre_archivo}_{carta.id_api}.webp")
-                    if os.path.exists(ruta_alt):
-                        pix = QPixmap(ruta_alt).scaled(size[0], size[1], Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                    if card_lang in ("en", "es", "fr", "pt"):
+                        pix = get_webp_pixmap(
+                            carta.id_api, carta.nombre, card_lang, size=size, allow_lang_fallback=True, variante=variante
+                        )
+                        if not pix:
+                            pix = get_pixmap_from_zip(nombre_archivo, size=size, id_api=carta.id_api)
+                        if not pix:
+                            ruta_alt = os.path.join(self.path_imagenes, f"{nombre_archivo}_{carta.id_api}.webp")
+                            if os.path.exists(ruta_alt):
+                                pix = QPixmap(ruta_alt).scaled(size[0], size[1], Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
 
                 # 3. Nunca ocultar la carta: mostrar placeholder limpio mientras se descarga el .webp
                 if not pix or pix.isNull():

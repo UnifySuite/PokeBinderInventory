@@ -7,7 +7,7 @@ import sqlite3
 import time
 from typing import Any
 
-CARD_DATA_MIGRATION_VERSION = 74
+CARD_DATA_MIGRATION_VERSION = 77
 
 VALID_STAGES = ("Basic", "Stage 1", "Stage 2", "Baby", "Restored", "Ninguno")
 
@@ -341,7 +341,9 @@ def normalize_cards_database(db_path: str, force: bool = False) -> dict[str, Any
         )
         updates["type_normalized"] = max(0, cur.rowcount)
 
-        # 8. Propagación multilingüe por `id_api` desde la fila `idioma='en'` hacia el resto de idiomas.
+        # 8. Propagación multilingüe por `id_api` desde `idioma='en'` SOLO hacia idiomas occidentales
+        #    (es/fr/pt) que comparten numeración de sets. Los sets asiáticos (ja/zh/zh-cn) tienen
+        #    numeración distinta y no deben heredar metadatos por colisión de id_api.
         cur.execute("CREATE INDEX IF NOT EXISTS idx_cartas_id_api ON Cartas(id_api)")
 
         cur.execute(
@@ -392,7 +394,7 @@ def normalize_cards_database(db_path: str, force: bool = False) -> dict[str, Any
             FROM Cartas AS en
             WHERE en.id_api = Cartas.id_api
               AND en.idioma = 'en'
-              AND Cartas.idioma != 'en'
+              AND Cartas.idioma IN ('es', 'fr', 'pt')
               AND (
                   ((Cartas.type IS NULL OR Cartas.type IN ('', 'Desconocido'))
                    AND en.type IS NOT NULL AND en.type NOT IN ('', 'Desconocido'))
@@ -412,6 +414,29 @@ def normalize_cards_database(db_path: str, force: bool = False) -> dict[str, Any
             """
         )
         updates["multilingual_propagated"] = max(0, cur.rowcount)
+
+        # 9. Limpiar stage / pokedex_id / generacion erróneos en cartas de Entrenador y Energía (v75)
+        has_pokedex_col = "pokedex_id" in cols
+        has_gen_col = "generacion" in cols
+        if has_pokedex_col and has_gen_col:
+            cur.execute(
+                """
+                UPDATE Cartas
+                SET stage = 'Ninguno',
+                    pokedex_id = NULL,
+                    generacion = NULL
+                WHERE (
+                    (trainer IS NOT NULL AND TRIM(trainer) != '' AND trainer NOT IN ('Ninguno', 'Desconocido', 'Normal'))
+                    OR nombre LIKE '%エネルギー%'
+                    OR nombre LIKE '%能量%'
+                    OR lower(nombre) LIKE '% energy'
+                    OR lower(nombre) LIKE 'energía %'
+                    OR lower(nombre) LIKE 'énergie %'
+                )
+                  AND (stage != 'Ninguno' OR pokedex_id IS NOT NULL OR generacion IS NOT NULL)
+                """
+            )
+            updates["non_pokemon_cleared"] = max(0, cur.rowcount)
 
         new_version = max(current_version, CARD_DATA_MIGRATION_VERSION)
         cur.execute(f"PRAGMA user_version = {new_version}")
@@ -528,25 +553,64 @@ def sync_catalog_from_seed_db(seed_db_path: str, user_db_path: str) -> dict[str,
                 else 0
             )
 
-            # Salida rápida (< 5 ms) si el catálogo de usuario ya está igual o más completo
+            seed_user_ver = int(cur.execute("PRAGMA seed_db.user_version").fetchone()[0] or 0)
+            dst_user_ver = int(cur.execute("PRAGMA main.user_version").fetchone()[0] or 0)
+
+            # Salida rápida (< 5 ms) si el catálogo de usuario ya está sincronizado con la misma versión
             if (
-                seed_cnt <= dst_cnt
-                and seed_img_cnt <= dst_img_cnt
+                seed_user_ver <= dst_user_ver
+                and seed_cnt == dst_cnt
+                and seed_img_cnt == dst_img_cnt
                 and seed_tcgdex_cnt >= dst_tcgdex_cnt
-                and seed_var_cnt <= dst_var_cnt
+                and seed_var_cnt == dst_var_cnt
                 and dst_legacy_vars <= seed_legacy_vars
             ):
                 res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 return res
 
-            if seed_has_var_tbl and seed_var_cnt > 0:
-                cur.execute(
-                    """
-                    INSERT OR REPLACE INTO main.carta_variante_imagenes (id_api, idioma, variante, image_url)
-                    SELECT id_api, idioma, variante, image_url FROM seed_db.carta_variante_imagenes
-                    """
+            if seed_has_var_tbl:
+                cur.execute("DELETE FROM main.carta_variante_imagenes")
+                if seed_var_cnt > 0:
+                    cur.execute(
+                        """
+                        INSERT OR REPLACE INTO main.carta_variante_imagenes (id_api, idioma, variante, image_url)
+                        SELECT id_api, idioma, variante, image_url FROM seed_db.carta_variante_imagenes
+                        """
+                    )
+                    res["inserted_variants"] = max(0, cur.rowcount)
+
+            # Purgar filas obsoletas/duplicadas eliminadas del catálogo semilla que NO estén en colecciones ni mazos
+            has_uc_tbl = bool(
+                cur.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='usuario_carta'").fetchone()
+            )
+            has_mc_tbl = bool(
+                cur.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='MazoCarta'").fetchone()
+            )
+            guard_clauses = []
+            if has_uc_tbl:
+                guard_clauses.append(
+                    "NOT EXISTS (SELECT 1 FROM main.usuario_carta AS uc "
+                    "WHERE uc.carta_id = main.Cartas.id_api "
+                    "AND COALESCE(uc.idioma, 'es') = COALESCE(main.Cartas.idioma, 'es'))"
                 )
-                res["inserted_variants"] = max(0, cur.rowcount)
+            if has_mc_tbl:
+                guard_clauses.append(
+                    "NOT EXISTS (SELECT 1 FROM main.MazoCarta AS mc "
+                    "WHERE mc.id_api = main.Cartas.id_api "
+                    "AND COALESCE(mc.idioma, 'es') = COALESCE(main.Cartas.idioma, 'es'))"
+                )
+            guard_sql = (" AND " + " AND ".join(guard_clauses)) if guard_clauses else ""
+            cur.execute(
+                f"""
+                DELETE FROM main.Cartas
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM seed_db.Cartas AS s
+                    WHERE s.id_api = main.Cartas.id_api
+                      AND COALESCE(s.idioma, 'es') = COALESCE(main.Cartas.idioma, 'es')
+                ){guard_sql}
+                """
+            )
+            res["deleted_obsolete"] = max(0, cur.rowcount)
 
             common_cols = [
                 c for c in (
@@ -562,7 +626,7 @@ def sync_catalog_from_seed_db(seed_db_path: str, user_db_path: str) -> dict[str,
             )
             res["inserted"] = max(0, cur.rowcount)
 
-            # Enriquecer / actualizar image_url faltantes o mejoradas (oficiales JP/TW/CHS)
+            # Enriquecer / sincronizar image_url desde seed_db cuando haya cambiado o haya sido depurada
             if "image_url" in seed_cols:
                 cur.execute(
                     """
@@ -571,28 +635,22 @@ def sync_catalog_from_seed_db(seed_db_path: str, user_db_path: str) -> dict[str,
                     FROM seed_db.Cartas AS s
                     WHERE s.id_api = main.Cartas.id_api
                       AND COALESCE(s.idioma, 'es') = COALESCE(main.Cartas.idioma, 'es')
-                      AND s.image_url IS NOT NULL AND s.image_url != ''
-                      AND (
-                          main.Cartas.image_url IS NULL
-                          OR main.Cartas.image_url = ''
-                          OR (
-                              main.Cartas.image_url != s.image_url
-                              AND (
-                                  s.image_url LIKE 'https://asia.pokemon-card.com/%'
-                                  OR s.image_url LIKE 'https://www.pokemon-card.com/%'
-                                  OR s.image_url LIKE 'https://raw.githubusercontent.com/duanxr/%'
-                              )
-                          )
-                      )
+                      AND COALESCE(main.Cartas.image_url, '') != COALESCE(s.image_url, '')
                     """
                 )
                 res["updated_images"] = max(0, cur.rowcount)
 
-            # Enriquecer metadatos faltantes (set_name='TCGDex', type='Desconocido', rarity='Desconocida', pokedex_id, generacion)
+            # Enriquecer y sincronizar metadatos corregidos desde seed_db
             cur.execute(
                 """
                 UPDATE main.Cartas
-                SET set_name = CASE
+                SET nombre = CASE
+                        WHEN s.nombre IS NOT NULL AND s.nombre != ''
+                        THEN s.nombre ELSE main.Cartas.nombre END,
+                    set_id = CASE
+                        WHEN s.set_id IS NOT NULL AND s.set_id != ''
+                        THEN s.set_id ELSE main.Cartas.set_id END,
+                    set_name = CASE
                         WHEN (main.Cartas.set_name IS NULL OR main.Cartas.set_name IN ('', 'N/A', 'TCGDex'))
                              AND s.set_name IS NOT NULL AND s.set_name NOT IN ('', 'N/A', 'TCGDex')
                         THEN s.set_name ELSE main.Cartas.set_name END,
@@ -605,6 +663,10 @@ def sync_catalog_from_seed_db(seed_db_path: str, user_db_path: str) -> dict[str,
                              AND s.rarity IS NOT NULL AND s.rarity NOT IN ('', 'Desconocida', 'Desconocido')
                         THEN s.rarity ELSE main.Cartas.rarity END,
                     stage = CASE
+                        WHEN s.stage = 'Ninguno'
+                             AND s.pokedex_id IS NULL
+                             AND (main.Cartas.pokedex_id IS NOT NULL OR main.Cartas.stage != 'Ninguno')
+                        THEN 'Ninguno'
                         WHEN (main.Cartas.stage IS NULL OR main.Cartas.stage IN ('', 'Ninguno', 'Desconocido'))
                              AND s.stage IS NOT NULL AND s.stage NOT IN ('', 'Ninguno', 'Desconocido')
                         THEN s.stage ELSE main.Cartas.stage END,
@@ -613,15 +675,12 @@ def sync_catalog_from_seed_db(seed_db_path: str, user_db_path: str) -> dict[str,
                              AND s.especial_type IS NOT NULL AND s.especial_type NOT IN ('', 'Normal', 'Ninguno')
                         THEN s.especial_type ELSE main.Cartas.especial_type END,
                     trainer = CASE
-                        WHEN (main.Cartas.trainer IS NULL OR main.Cartas.trainer IN ('', 'Ninguno', 'Desconocido'))
-                             AND s.trainer IS NOT NULL AND s.trainer NOT IN ('', 'Ninguno', 'Desconocido')
+                        WHEN s.trainer IS NOT NULL AND s.trainer != ''
                         THEN s.trainer ELSE main.Cartas.trainer END,
-                    generacion = COALESCE(main.Cartas.generacion, s.generacion),
-                    pokedex_id = COALESCE(main.Cartas.pokedex_id, s.pokedex_id),
+                    generacion = s.generacion,
+                    pokedex_id = s.pokedex_id,
                     variantes_disponibles = CASE
-                        WHEN s.variantes_disponibles IS NOT NULL
-                             AND s.variantes_disponibles != ''
-                             AND s.variantes_disponibles != 'normal,reverse,holo'
+                        WHEN s.variantes_disponibles IS NOT NULL AND s.variantes_disponibles != ''
                         THEN s.variantes_disponibles
                         ELSE main.Cartas.variantes_disponibles
                     END
@@ -629,18 +688,18 @@ def sync_catalog_from_seed_db(seed_db_path: str, user_db_path: str) -> dict[str,
                 WHERE s.id_api = main.Cartas.id_api
                   AND COALESCE(s.idioma, 'es') = COALESCE(main.Cartas.idioma, 'es')
                   AND (
-                      ((main.Cartas.set_name IS NULL OR main.Cartas.set_name IN ('', 'N/A', 'TCGDex'))
-                       AND s.set_name IS NOT NULL AND s.set_name NOT IN ('', 'N/A', 'TCGDex'))
+                      COALESCE(main.Cartas.nombre, '') != COALESCE(s.nombre, '')
+                      OR COALESCE(main.Cartas.set_id, '') != COALESCE(s.set_id, '')
+                      OR ((main.Cartas.set_name IS NULL OR main.Cartas.set_name IN ('', 'N/A', 'TCGDex'))
+                          AND s.set_name IS NOT NULL AND s.set_name NOT IN ('', 'N/A', 'TCGDex'))
                       OR ((main.Cartas.type IS NULL OR main.Cartas.type IN ('', 'Desconocido'))
                           AND s.type IS NOT NULL AND s.type NOT IN ('', 'Desconocido'))
                       OR ((main.Cartas.rarity IS NULL OR main.Cartas.rarity IN ('', 'Desconocida', 'Desconocido'))
                           AND s.rarity IS NOT NULL AND s.rarity NOT IN ('', 'Desconocida', 'Desconocido'))
-                      OR (main.Cartas.pokedex_id IS NULL AND s.pokedex_id IS NOT NULL)
-                      OR ((main.Cartas.generacion IS NULL OR main.Cartas.generacion = '') AND s.generacion IS NOT NULL AND s.generacion != '')
-                      OR (s.variantes_disponibles IS NOT NULL
-                          AND s.variantes_disponibles != ''
-                          AND s.variantes_disponibles != 'normal,reverse,holo'
-                          AND COALESCE(main.Cartas.variantes_disponibles, 'normal,reverse,holo') != s.variantes_disponibles)
+                      OR COALESCE(main.Cartas.trainer, '') != COALESCE(s.trainer, '')
+                      OR COALESCE(main.Cartas.pokedex_id, -1) != COALESCE(s.pokedex_id, -1)
+                      OR COALESCE(main.Cartas.generacion, '') != COALESCE(s.generacion, '')
+                      OR COALESCE(main.Cartas.variantes_disponibles, '') != COALESCE(s.variantes_disponibles, '')
                   )
                 """
             )

@@ -544,10 +544,17 @@ def filtro_cartas_sqlalchemy(
 
     campos_like = ["nombre", "type", "rarity", "edition", "set_name", "especial_type", "trainer"]
 
-    # Query base con JOIN a la tabla intermedia
+    # Query base con JOIN a la tabla intermedia respetando idioma
+    from sqlalchemy import and_, func
     query = (
         session.query(Cartas)
-        .join(UsuarioCarta, Cartas.id_api == UsuarioCarta.carta_id)
+        .join(
+            UsuarioCarta,
+            and_(
+                Cartas.id_api == UsuarioCarta.carta_id,
+                func.coalesce(Cartas.idioma, "es") == func.coalesce(UsuarioCarta.idioma, "es"),
+            ),
+        )
         .filter(UsuarioCarta.usuario_nombre == user)
     )
 

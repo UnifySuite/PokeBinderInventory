@@ -375,23 +375,52 @@ def _match_segment(segment: str) -> str | None:
     return POKEMON_GENERATION_MAP[k] if k else None
 
 
+_ENERGY_NAME_TOKENS = (
+    "エネルギー",
+    "能量",
+)
+
+
+def _is_energy_card_name(card_name: str) -> bool:
+    if not card_name:
+        return False
+    low = card_name.strip().lower()
+    if any(tok in card_name for tok in _ENERGY_NAME_TOKENS):
+        return True
+    if low.startswith(("energía ", "energia ", "energy ", "énergie ", "basic ", "special energy")):
+        if any(w in low for w in ("energy", "energía", "energia", "énergie")):
+            return True
+    if low.endswith((" energy", " energía", " energia", " énergie")):
+        return True
+    return False
+
+
+def _is_trainer_value(trainer: str | None) -> bool:
+    if not trainer:
+        return False
+    t = str(trainer).strip().lower()
+    return bool(t) and t not in ("ninguno", "desconocido", "normal", "none", "n/a")
+
+
 def detect_card_info(
     card_name: str,
     stage: str | None = None,
     card_type: str | None = None,
+    trainer: str | None = None,
 ) -> tuple[str | None, int | None]:
     """
     Detecta simultáneamente (generaciones_csv, pokedex_id) de una carta Pokémon.
     Para Tag Team devuelve todas las generaciones encontradas y el menor pokedex_id.
+    Retorna (None, None) para cartas de Entrenador o Energía.
     """
     if not card_name:
         return None, None
+    if _is_trainer_value(trainer):
+        return None, None
     if stage and str(stage).strip().lower() in _NON_POKEMON_STAGES:
         return None, None
-    low_name = card_name.strip().lower()
-    if low_name.startswith(("energía ", "energy ", "basic ", "special energy")):
-        if "energy" in low_name or "energía" in low_name or "énergie" in low_name:
-            return None, None
+    if _is_energy_card_name(card_name):
+        return None, None
 
     parts = re.split(r"\s*&\s*|\s+(?:and|y|e)\s+", card_name, flags=re.IGNORECASE)
     found_gens: list[str] = []
@@ -424,28 +453,27 @@ def detect_card_generations(
     return gen_str
 
 
-def find_matching_pokedex_ids(query_text: str) -> tuple[list[int], str | None]:
+def _resolve_pokemon_query(query_text: str) -> tuple[list[int], str | None, str, bool]:
     """
-    Dado un texto de búsqueda (ej. 'sylveon', 'sylveon ex', 'pikachu', 'nymphali'),
-    retorna (lista_pokedex_ids, sufijo_mecanica_opcional) para permitir búsqueda
-    multi-idioma sobre cartas en japonés, chino simplificado, chino tradicional y francés.
+    Resuelve un texto de búsqueda hacia `(dex_ids, suffix_req, base_query, is_exact_species)`.
+    `is_exact_species=True` indica que el usuario escribió el nombre exacto de una especie
+    (ej. 'sylveon', 'mew', 'abra', 'aron', 'sylveon ex'), evitando colar otras especies por subcadena.
     """
     norm = _norm_key(query_text)
     if not norm or len(norm) < 3:
-        return [], None
+        return [], None, norm, False
 
-    # Detectar sufijo de mecánica opcional (ej. 'sylveon ex', 'sylveon vmax')
     suffix_req = None
-    m_suf = re.search(r"\b(vmax|vstar|v-union|gx|ex|v)\b$", norm, re.IGNORECASE)
+    m_suf = re.search(r"\b(vmax|vstar|v-union|gx|ex|v|break|legend|lv\s*x)\b$", norm, re.IGNORECASE)
     base_q = norm
     if m_suf:
         suffix_req = m_suf.group(1).lower()
         base_q = norm[: m_suf.start()].strip()
         if len(base_q) < 3:
-            return [], None
+            return [], None, base_q, False
 
     if base_q in POKEMON_DEX_ID_MAP:
-        return [POKEMON_DEX_ID_MAP[base_q]], suffix_req
+        return [POKEMON_DEX_ID_MAP[base_q]], suffix_req, base_q, True
 
     # Coincidencia por prefijo en nombres de especies (para búsquedas parciales ej. 'sylv', 'pika')
     if len(base_q) >= 4:
@@ -454,51 +482,127 @@ def find_matching_pokedex_ids(query_text: str) -> tuple[list[int], str | None]:
             if name_k.startswith(base_q)
         })
         if 0 < len(matched) <= 25:
-            return matched, suffix_req
+            return matched, suffix_req, base_q, False
 
-    return [], None
+    return [], None, base_q, False
+
+
+def find_matching_pokedex_ids(query_text: str) -> tuple[list[int], str | None]:
+    """
+    Dado un texto de búsqueda (ej. 'sylveon', 'sylveon ex', 'pikachu', 'nymphali'),
+    retorna (lista_pokedex_ids, sufijo_mecanica_opcional) para permitir búsqueda
+    multi-idioma sobre cartas en japonés, chino simplificado, chino tradicional y francés.
+    """
+    dex_ids, suffix_req, _base_q, _is_exact = _resolve_pokemon_query(query_text)
+    return dex_ids, suffix_req
 
 
 _TAG_TEAM_LOCALIZED_ALIASES: dict[int, tuple[str, ...]] = {
-    700: ("nymphali", "ニンフィア", "仙子伊布"),
-    197: ("noctali", "ブラッキー", "月亮伊布"),
-    196: ("mentali", "エーフィ", "太阳伊布", "太陽伊布"),
-    133: ("evoli", "イーブイ", "伊布"),
-    25: ("ピカチュウ", "皮卡丘"),
     6: ("dracaufeu", "リザードン", "喷火龙", "噴火龍"),
-    282: ("サーナイト", "沙奈朵"),
-    94: ("ectoplasma", "ゲンガー", "耿鬼"),
-    150: ("ミュウツー", "超梦", "超夢"),
-    151: ("ミュウ", "梦幻", "夢幻"),
-    778: ("mimiqui", "ミミッキュ", "谜拟丘", "謎擬Q"),
+    25: ("ピカチュウ", "皮卡丘"),
     54: ("psykokwak", "コダック", "可达鸭", "可達鴨"),
+    79: ("ramoloss", "ヤドン", "呆呆兽", "呆呆獸"),
+    94: ("ectoplasma", "ゲンガー", "耿鬼"),
+    133: ("evoli", "évoli", "イーブイ", "伊布&", "伊布＆", "&伊布", "＆伊布"),
+    143: ("ronflex", "カビゴン", "卡比兽", "卡比獸"),
+    145: ("électhor", "electhor", "サンダー", "闪电鸟", "閃電鳥"),
+    146: ("sulfura", "ファイヤー", "火焰鸟", "火焰鳥"),
+    150: ("ミュウツー", "超梦", "超夢"),
+    151: ("&ミュウ", "＆ミュウ", "ミュウ&", "ミュウ＆", "梦幻", "夢幻"),
+    173: (", mélo ", "ピィ", "皮宝宝", "皮寶寶"),
+    174: ("toudoudou", "ププリン", "宝宝丁", "寶寶丁"),
+    175: ("トゲピー", "波克比"),
+    196: ("mentali", "エーフィ", "太阳伊布", "太陽伊布"),
+    197: ("noctali", "ブラッキー", "月亮伊布"),
+    244: ("エンテイ", "炎帝"),
+    245: ("スイクン", "水君"),
+    251: ("セレビィ", "时拉比", "時拉比"),
+    282: ("サーナイト", "沙奈朵"),
+    302: ("ténéfix", "tenefix", "ヤミラミ", "勾魂眼"),
+    321: ("ホエルオー", "吼鲸王", "吼鯨王"),
+    381: ("ラティオス", "拉帝欧斯", "拉帝歐斯"),
+    383: ("グラードン", "固拉多"),
+    386: ("デオキシス", "代欧奇希斯", "代歐奇希斯"),
+    393: ("tiplouf", "ポッチャマ", "波加曼"),
+    428: ("lockpin", "ミミロップ", "长耳兔", "長耳兔"),
+    483: ("ディアルガ", "帝牙卢卡", "帝牙盧卡"),
+    484: ("パルキア", "帕路奇亚", "帕路奇亞"),
+    487: ("ギラティナ", "骑拉帝纳", "騎拉帝納"),
+    491: ("ダークライ", "达克莱伊", "達克萊伊"),
+    493: ("アルセウス", "阿尔宙斯", "阿爾宙斯"),
+    495: ("vipélierre", "vipelierre", "ツタージャ", "藤藤蛇"),
+    643: ("レシラム", "莱希拉姆", "萊希拉姆"),
+    644: ("ゼクロム", "捷克罗姆", "捷克羅姆"),
+    654: ("roussil", "テールナー", "长尾火狐", "長尾火狐"),
+    658: ("amphinobi", "ゲッコウガ", "甲贺忍蛙", "甲賀忍蛙"),
+    700: ("nymphali", "ニンフィア", "仙子伊布", "仙子精靈", "仙子精灵"),
+    709: ("desséliande", "desseliande", "オーロット", "朽木妖"),
+    722: ("brindibou", "モクロー", "木木枭", "木木梟"),
+    778: ("mimiqui", "ミミッキュ", "谜拟丘", "謎擬Q", "謎擬Ｑ", "谜拟Q"),
+    792: ("ルナアーラ", "露奈雅拉"),
+    795: ("cancrelove", "フェローチェ", "费洛美螂", "費洛美螂"),
+    802: ("マーシャドー", "玛夏多", "瑪夏多"),
+    804: ("mandrillon", "アーゴヨン", "四颚针龙", "四顎針龍"),
+    809: ("メルメタル", "美录梅塔", "美錄梅塔"),
 }
 
 
 def build_card_name_search_filter(text: str, cartas_model):
     """
-    Construye una expresión SQLAlchemy que busca por nombre literal Y además
-    por `pokedex_id` cuando el término corresponde a una especie Pokémon,
-    permitiendo encontrar cartas en chino/japonés/francés buscando en español/inglés.
+    Construye una expresión SQLAlchemy para búsqueda por nombre de carta:
+    - Si el término coincide exactamente con una especie Pokémon (ej. 'sylveon', 'mew', 'abra', 'aron'),
+      filtra con precisión por `pokedex_id` + cartas duales (Tag Team / LEGEND) donde participe esa especie,
+      evitando que se cuelen otras especies por subcadena (ej. 'Mewtwo' al buscar 'Mew', 'Volcarona' al buscar 'Aron').
+    - Si es una búsqueda parcial o de Entrenador/Energía, combina subcadena de nombre + coincidencias por prefijo.
     """
-    from sqlalchemy import and_, or_
+    from sqlalchemy import and_, not_, or_
 
     clean = str(text or "").strip()
     name_clause = cartas_model.nombre.ilike(f"%{clean}%")
-    dex_ids, suffix_req = find_matching_pokedex_ids(clean)
+    dex_ids, suffix_req, base_q, is_exact_species = _resolve_pokemon_query(clean)
     if not dex_ids:
         return name_clause
 
-    clauses = [name_clause]
-    dex_clause = cartas_model.pokedex_id.in_(dex_ids)
-    # Incluir alias localizados para Tag Team cuyo pokedex_id pertenece al compañero
-    alias_clauses = []
+    is_dual_card = or_(
+        cartas_model.nombre.like("%&%"),
+        cartas_model.nombre.like("%＆%"),
+        cartas_model.nombre.ilike("% y %"),
+        cartas_model.nombre.ilike("% and %"),
+        cartas_model.nombre.ilike("% et %"),
+    )
+
+    partner_clauses = []
+    if base_q:
+        partner_clauses.extend([
+            cartas_model.nombre.ilike(f"%& {base_q}"),
+            cartas_model.nombre.ilike(f"%& {base_q} %"),
+            cartas_model.nombre.ilike(f"%& {base_q}-%"),
+            cartas_model.nombre.ilike(f"%{base_q} &%"),
+            cartas_model.nombre.ilike(f"% y {base_q}"),
+            cartas_model.nombre.ilike(f"% y {base_q} %"),
+            cartas_model.nombre.ilike(f"% y {base_q}-%"),
+            cartas_model.nombre.ilike(f"%{base_q} y %"),
+            cartas_model.nombre.ilike(f"%, {base_q} y %"),
+            cartas_model.nombre.ilike(f"% et {base_q}"),
+            cartas_model.nombre.ilike(f"% et {base_q} %"),
+            cartas_model.nombre.ilike(f"% et {base_q}-%"),
+            cartas_model.nombre.ilike(f"%{base_q} et %"),
+            cartas_model.nombre.ilike(f"%, {base_q} et %"),
+        ])
     if len(dex_ids) <= 3:
         for d_id in dex_ids:
             for al in _TAG_TEAM_LOCALIZED_ALIASES.get(d_id, ()):
-                alias_clauses.append(cartas_model.nombre.ilike(f"%{al}%"))
-    if alias_clauses:
-        dex_clause = or_(dex_clause, *alias_clauses)
+                if d_id == 133 and al in ("伊布&", "伊布＆"):
+                    c = cartas_model.nombre.like(f"{al}%")
+                else:
+                    c = cartas_model.nombre.ilike(f"%{al}%")
+                if d_id == 151 and al in ("&ミュウ", "＆ミュウ"):
+                    c = and_(c, not_(cartas_model.nombre.like("%&ミュウツー%")), not_(cartas_model.nombre.like("%＆ミュウツー%")))
+                partner_clauses.append(c)
+
+    dex_clause = cartas_model.pokedex_id.in_(dex_ids)
+    if partner_clauses:
+        dex_clause = or_(dex_clause, and_(is_dual_card, or_(*partner_clauses)))
 
     if suffix_req:
         dex_clause = and_(
@@ -508,23 +612,31 @@ def build_card_name_search_filter(text: str, cartas_model):
                 cartas_model.especial_type.ilike(f"%{suffix_req}%"),
             ),
         )
-    clauses.append(dex_clause)
-    return or_(*clauses)
+
+    if is_exact_species:
+        return dex_clause
+
+    return or_(name_clause, dex_clause)
 
 
 def detect_card_pokedex_id(
     card_name: str,
     stage: str | None = None,
     card_type: str | None = None,
+    trainer: str | None = None,
 ) -> int | None:
-    _, dex_id = detect_card_info(card_name, stage=stage, card_type=card_type)
+    _, dex_id = detect_card_info(card_name, stage=stage, card_type=card_type, trainer=trainer)
     return dex_id
+
+
+_WESTERN_SHARED_ID_LANGS = {"en", "es", "fr", "pt"}
 
 
 def populate_generations_in_db(db_path: str, force: bool = False) -> tuple[int, int]:
     """
     Asegura las columnas `generacion` y `pokedex_id` en `Cartas` y las puebla offline.
-    Propaga ambos valores por `id_api` entre idiomas (ja/zh/fr/pt/es/en).
+    Solo propaga por `id_api` entre idiomas occidentales (en/es/fr/pt) que comparten
+    numeración de sets, evitando contaminar sets asiáticos (ja/zh/zh-cn) con colisiones de ID.
     Retorna (actualizadas, total_con_generacion).
     """
     if not db_path or not os.path.exists(db_path):
@@ -544,9 +656,11 @@ def populate_generations_in_db(db_path: str, force: bool = False) -> tuple[int, 
         cur.execute("CREATE INDEX IF NOT EXISTS idx_cartas_generacion ON Cartas(generacion)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_cartas_pokedex_id ON Cartas(pokedex_id)")
 
+        has_trainer_col = "trainer" in cols
+        trainer_sel = "trainer" if has_trainer_col else "NULL"
         where_clause = "" if force else "WHERE generacion IS NULL OR pokedex_id IS NULL"
         rows = cur.execute(
-            f"SELECT id, id_api, nombre, stage, type, generacion, pokedex_id FROM Cartas {where_clause}"
+            f"SELECT id, id_api, idioma, nombre, stage, type, {trainer_sel}, generacion, pokedex_id FROM Cartas {where_clause}"
         ).fetchall()
 
         if not rows:
@@ -556,25 +670,33 @@ def populate_generations_in_db(db_path: str, force: bool = False) -> tuple[int, 
             return 0, total
 
         updates: list[tuple[str | None, int | None, int]] = []
-        by_id_api: dict[str, tuple[str | None, int | None]] = {}
+        by_id_api_western: dict[str, tuple[str | None, int | None]] = {}
 
         if not force:
-            for api_id, g, dx in cur.execute(
-                "SELECT id_api, generacion, pokedex_id FROM Cartas WHERE generacion IS NOT NULL AND generacion != ''"
+            for api_id, lang, g, dx in cur.execute(
+                "SELECT id_api, idioma, generacion, pokedex_id FROM Cartas "
+                "WHERE idioma IN ('en', 'es', 'fr', 'pt') AND generacion IS NOT NULL AND generacion != ''"
             ).fetchall():
-                if api_id not in by_id_api:
-                    by_id_api[api_id] = (g, dx)
+                if api_id not in by_id_api_western or lang == "en":
+                    by_id_api_western[api_id] = (g, dx)
 
-        pending_by_api: list[tuple[int, str]] = []
-        for row_id, id_api, nombre, stage, ctype, cur_gen, cur_dex in rows:
+        pending_western_by_api: list[tuple[int, str]] = []
+        for row_id, id_api, idioma, nombre, stage, ctype, trainer, cur_gen, cur_dex in rows:
+            lang = str(idioma or "es").strip().lower()
+            if _is_trainer_value(trainer) or _is_energy_card_name(nombre or ""):
+                if cur_gen is not None or cur_dex is not None:
+                    updates.append((None, None, row_id))
+                continue
+
             if cur_dex is not None and not cur_gen:
                 gen_from_dex = DEX_ID_TO_GENERATION.get(int(cur_dex))
                 if gen_from_dex:
                     updates.append((gen_from_dex, int(cur_dex), row_id))
-                    if id_api not in by_id_api:
-                        by_id_api[id_api] = (gen_from_dex, int(cur_dex))
+                    if lang in _WESTERN_SHARED_ID_LANGS and (id_api not in by_id_api_western or lang == "en"):
+                        by_id_api_western[id_api] = (gen_from_dex, int(cur_dex))
                     continue
-            gen, dex = detect_card_info(nombre, stage=stage, card_type=ctype)
+
+            gen, dex = detect_card_info(nombre, stage=stage, card_type=ctype, trainer=trainer)
             if cur_dex is not None and dex is None:
                 dex = int(cur_dex)
                 if not gen:
@@ -582,13 +704,13 @@ def populate_generations_in_db(db_path: str, force: bool = False) -> tuple[int, 
             if gen or dex is not None:
                 if gen != cur_gen or dex != cur_dex:
                     updates.append((gen, dex, row_id))
-                if id_api not in by_id_api:
-                    by_id_api[id_api] = (gen, dex)
-            else:
-                pending_by_api.append((row_id, id_api))
+                if lang in _WESTERN_SHARED_ID_LANGS and (id_api not in by_id_api_western or lang == "en"):
+                    by_id_api_western[id_api] = (gen, dex)
+            elif lang in _WESTERN_SHARED_ID_LANGS:
+                pending_western_by_api.append((row_id, id_api))
 
-        for row_id, id_api in pending_by_api:
-            info = by_id_api.get(id_api)
+        for row_id, id_api in pending_western_by_api:
+            info = by_id_api_western.get(id_api)
             if info and (info[0] or info[1] is not None):
                 updates.append((info[0], info[1], row_id))
 

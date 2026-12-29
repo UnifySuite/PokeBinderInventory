@@ -13,7 +13,8 @@ from PyQt6.QtGui import QFont, QPixmap, QPainter, QPainterPath, QColor, QIcon, Q
 
 from MyQtApp.config import (
     STYLE_FILE, STYLE_DARK_FILE, load_settings, save_settings,
-    DEFAULT_SETTINGS, SUPPORTED_CURRENCIES, get_available_music_tracks, MUSIC_TRACK_NAMES,
+    DEFAULT_SETTINGS, OPTIONAL_CARD_LANGUAGES, get_enabled_optional_card_languages,
+    SUPPORTED_CURRENCIES, get_available_music_tracks, MUSIC_TRACK_NAMES,
     PROJECT_ROOT, BUNDLE_DIR, EXE_DIR, ICONS_DIR, PERFIL_DIR
 )
 from MyQtApp.i18n import t, language_manager
@@ -458,6 +459,26 @@ class AjustesWidget(QWidget):
         row_lang, self.lbl_idioma = _make_setting_row(t("Idioma"), self.combo_lang)
         sys_layout.addLayout(row_lang)
 
+        # Fila: Idiomas de cartas opcionales (Francés / Portugués)
+        opt_langs_wrap = QWidget()
+        opt_langs_lay = QHBoxLayout(opt_langs_wrap)
+        opt_langs_lay.setContentsMargins(0, 0, 0, 0)
+        opt_langs_lay.setSpacing(6)
+        enabled_opt_langs = set(get_enabled_optional_card_languages(self.settings))
+        self._opt_card_lang_btns: dict[str, QPushButton] = {}
+        for lang_code, lang_label in (("fr", "🇫🇷 Français"), ("pt", "🇵🇹 Português")):
+            is_on = lang_code in enabled_opt_langs
+            btn_opt = QPushButton(lang_label)
+            btn_opt.setProperty("class", "pill selected" if is_on else "pill")
+            btn_opt.setFixedHeight(32)
+            btn_opt.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_opt.setToolTip(t("Activa idiomas opcionales en Buscar (se descargan bajo demanda)"))
+            btn_opt.clicked.connect(lambda checked=False, lc=lang_code: self.toggle_optional_card_language(lc))
+            opt_langs_lay.addWidget(btn_opt, 1)
+            self._opt_card_lang_btns[lang_code] = btn_opt
+        row_opt_langs, self.lbl_opt_card_langs = _make_setting_row(t("Idiomas de cartas"), opt_langs_wrap)
+        sys_layout.addLayout(row_opt_langs)
+
         # Fila: Moneda (Issue #66)
         self.combo_moneda = QComboBox()
         for code, info in SUPPORTED_CURRENCIES.items():
@@ -687,6 +708,12 @@ class AjustesWidget(QWidget):
         if hasattr(self, "lbl_anim_speed") and self.lbl_anim_speed:
             self.lbl_anim_speed.setText(t("Ritmo de Animaciones"))
         self.lbl_idioma.setText(t("Idioma"))
+        if hasattr(self, "lbl_opt_card_langs") and self.lbl_opt_card_langs:
+            self.lbl_opt_card_langs.setText(t("Idiomas de cartas"))
+        if hasattr(self, "_opt_card_lang_btns"):
+            tip_txt = t("Activa idiomas opcionales en Buscar (se descargan bajo demanda)")
+            for b in self._opt_card_lang_btns.values():
+                b.setToolTip(tip_txt)
         if hasattr(self, "lbl_moneda") and self.lbl_moneda:
             self.lbl_moneda.setText(t("Moneda"))
         if hasattr(self, "lbl_tcgmatch_key") and self.lbl_tcgmatch_key:
@@ -784,6 +811,28 @@ class AjustesWidget(QWidget):
         selected_lang = self.combo_lang.currentText()
         language_manager.set_language(selected_lang)
 
+    def _refresh_optional_card_lang_buttons(self):
+        enabled = set(get_enabled_optional_card_languages(self.settings))
+        for lc, btn in getattr(self, "_opt_card_lang_btns", {}).items():
+            is_on = lc in enabled
+            btn.setProperty("class", "pill selected" if is_on else "pill")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def toggle_optional_card_language(self, lang_code: str):
+        if lang_code not in OPTIONAL_CARD_LANGUAGES:
+            return
+        current = set(get_enabled_optional_card_languages(self.settings))
+        if lang_code in current:
+            current.remove(lang_code)
+        else:
+            current.add(lang_code)
+        ordered = [lc for lc in OPTIONAL_CARD_LANGUAGES if lc in current]
+        self.settings["idiomas_cartas_opcionales"] = ordered
+        save_settings(self.settings)
+        self._refresh_optional_card_lang_buttons()
+        language_manager.card_languages_changed.emit(ordered)
+
     def on_currency_changed(self, _index):
         code = self.combo_moneda.currentData()
         if code and code in SUPPORTED_CURRENCIES:
@@ -859,6 +908,8 @@ class AjustesWidget(QWidget):
         self.font_slider.setValue(self.settings["tamano_fuente"])
         self.combo_lang.setCurrentText(self.settings["idioma"])
         language_manager.set_language(self.settings["idioma"])
+        self._refresh_optional_card_lang_buttons()
+        language_manager.card_languages_changed.emit(get_enabled_optional_card_languages(self.settings))
         self.btn_tamcart.setText(t(self.settings["tamano_cartas"]))
 
         # Actualizar botones circulares de pista

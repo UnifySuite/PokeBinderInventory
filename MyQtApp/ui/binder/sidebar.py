@@ -555,10 +555,11 @@ class InventorySidebar(QWidget):
             if self.coleccion_activa:
                 query = query.filter(UsuarioCarta.categoria == self.coleccion_activa)
 
-            # 2. Buscar por nombre
+            # 2. Buscar por nombre (incluyendo búsqueda multilingüe exacta por especie Pokédex)
             texto = self.buscador.text().strip().lower()
             if texto:
-                query = query.filter(func.lower(Cartas.nombre).like(f"%{texto}%"))
+                from MyQtApp.app.pokemon_generations import build_card_name_search_filter
+                query = query.filter(build_card_name_search_filter(texto, Cartas))
 
             rows = query.all()
 

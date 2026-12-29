@@ -710,12 +710,27 @@ TRANSLATIONS = {
         "日本語": "バインダー上のカードのバリエーション、情報アイコン、言語、スリーブ背景色の表示を切り替えます",
         "Français": "Afficher ou masquer la variante, l'info, la langue et la couleur de sleeve sur les cartes",
         "Português": "Ativa ou desativa variante, ícone de info, idioma e cor de sleeve nas cartas"
+    },
+    "Idiomas de cartas": {
+        "Español": "Idiomas de cartas",
+        "English": "Card Languages",
+        "日本語": "カードの言語",
+        "Français": "Langues des cartes",
+        "Português": "Idiomas das cartas"
+    },
+    "Activa idiomas opcionales en Buscar (se descargan bajo demanda)": {
+        "Español": "Activa idiomas opcionales en Buscar (se descargan bajo demanda)",
+        "English": "Enable optional card languages in Search (downloaded on demand)",
+        "日本語": "検索でオプションのカード言語を有効にします（オンデマンド取得）",
+        "Français": "Activez des langues de cartes optionnelles dans Rechercher (téléchargées à la demande)",
+        "Português": "Ative idiomas opcionais de cartas em Buscar (baixados sob demanda)"
     }
 }
 
 
 class LanguageManager(QObject):
     language_changed = pyqtSignal(str)
+    card_languages_changed = pyqtSignal(list)
 
     def __init__(self):
         super().__init__()

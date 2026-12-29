@@ -23,7 +23,26 @@ DEFAULT_SETTINGS = {
     "custom_colors": [],
     "tcgmatch_api_key": "",
     "moneda": "USD",
+    "idiomas_cartas_opcionales": [],
 }
+
+BASE_CARD_LANGUAGES: tuple[str, ...] = ("es", "en", "ja", "zh-cn", "zh")
+OPTIONAL_CARD_LANGUAGES: tuple[str, ...] = ("fr", "pt")
+
+
+def get_enabled_optional_card_languages(settings: dict | None = None) -> list[str]:
+    """Retorna la lista ordenada de idiomas opcionales de cartas activados por el usuario."""
+    data = settings if isinstance(settings, dict) else load_settings()
+    raw = data.get("idiomas_cartas_opcionales", [])
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    enabled_set = {str(x).strip().lower() for x in raw if x}
+    return [lang for lang in OPTIONAL_CARD_LANGUAGES if lang in enabled_set]
+
+
+def get_enabled_card_languages(settings: dict | None = None) -> list[str]:
+    """Retorna todos los idiomas de cartas visibles en Buscar (base + opcionales habilitados)."""
+    return list(BASE_CARD_LANGUAGES) + get_enabled_optional_card_languages(settings)
 
 CARD_BASE_WIDTH = 120
 CARD_BASE_HEIGHT = 170

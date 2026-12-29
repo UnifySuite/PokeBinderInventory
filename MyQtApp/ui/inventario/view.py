@@ -25,7 +25,7 @@ from MyQtApp.ui.CardWidget import ClickableLabel, CardItemWidget, VariantLegendB
 from MyQtApp.ui.FilterVisualBar import EnergyTypeFilterBar
 from MyQtApp.ui.toast import show_toast
 from sqlalchemy import func, and_
-from MyQtApp.config import SOUNDS_DIR, normalize_variant_name
+from MyQtApp.config import SOUNDS_DIR, get_enabled_card_languages, normalize_variant_name
 from MyQtApp.i18n import t, language_manager
 
 
@@ -151,14 +151,7 @@ class GaleriaCartasInventario(InventarioCollectionsMixin, QWidget):
         # Filtro de Idioma
         self.combo_idioma = QComboBox()
         self.combo_idioma.setProperty("class", "FilterCombo")
-        self.combo_idioma.addItem(f"{t('Idioma')}: {t('Todos')}", None)
-        self.combo_idioma.addItem("Español", "es")
-        self.combo_idioma.addItem("English", "en")
-        self.combo_idioma.addItem("日本語", "ja")
-        self.combo_idioma.addItem("Français", "fr")
-        self.combo_idioma.addItem("Português", "pt")
-        self.combo_idioma.addItem("简体中文", "zh-cn")
-        self.combo_idioma.addItem("繁體中文", "zh")
+        self._populate_idioma_combo()
         self.combo_idioma.currentIndexChanged.connect(self.reset_page_and_actualizar)
         row2.addWidget(self.combo_idioma, stretch=1)
 
@@ -327,6 +320,48 @@ class GaleriaCartasInventario(InventarioCollectionsMixin, QWidget):
         self.actualizar_valor_total()
         self.actualizar_galeria()
         language_manager.language_changed.connect(self.retranslate_ui)
+        language_manager.card_languages_changed.connect(self._on_card_languages_changed)
+
+    def _populate_idioma_combo(self):
+        prev_lang = self.combo_idioma.currentData() if self.combo_idioma.count() > 0 else None
+        visible_langs = set(get_enabled_card_languages())
+        try:
+            owned_langs = (
+                self.session.query(UsuarioCarta.idioma)
+                .filter(UsuarioCarta.usuario_nombre == self.nombre_usuario)
+                .distinct()
+                .all()
+            )
+            for (lg,) in owned_langs:
+                if lg:
+                    visible_langs.add(str(lg).strip().lower())
+        except Exception:
+            pass
+
+        all_options = [
+            ("Español", "es"),
+            ("English", "en"),
+            ("日本語", "ja"),
+            ("Français", "fr"),
+            ("Português", "pt"),
+            ("简体中文", "zh-cn"),
+            ("繁體中文", "zh"),
+        ]
+        self.combo_idioma.blockSignals(True)
+        self.combo_idioma.clear()
+        self.combo_idioma.addItem(f"{t('Idioma')}: {t('Todos')}", None)
+        for label, code in all_options:
+            if code in visible_langs:
+                self.combo_idioma.addItem(label, code)
+        if prev_lang:
+            idx = self.combo_idioma.findData(prev_lang)
+            self.combo_idioma.setCurrentIndex(idx if idx >= 0 else 0)
+        else:
+            self.combo_idioma.setCurrentIndex(0)
+        self.combo_idioma.blockSignals(False)
+
+    def _on_card_languages_changed(self, _enabled_optional=None):
+        self._populate_idioma_combo()
 
 
     # ✅ SQLAlchemy: cargar combos
@@ -594,15 +629,16 @@ class GaleriaCartasInventario(InventarioCollectionsMixin, QWidget):
                 )
                 if not pixmap:
                     needs_download = True
-                    pixmap = get_webp_pixmap(
-                        id_api, nombre, card_lang, size=size, allow_lang_fallback=True, variante=variante
-                    )
-                if not pixmap:
-                    pixmap = get_pixmap_from_zip(nombre_archivo, size=size, id_api=id_api)
-                if not pixmap:
-                    ruta_alt = os.path.join(self.path_imagenes, f"{nombre_archivo}_{id_api}.webp")
-                    if os.path.exists(ruta_alt):
-                        pixmap = QPixmap(ruta_alt).scaled(size[0], size[1], Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                    if card_lang in ("en", "es", "fr", "pt"):
+                        pixmap = get_webp_pixmap(
+                            id_api, nombre, card_lang, size=size, allow_lang_fallback=True, variante=variante
+                        )
+                        if not pixmap:
+                            pixmap = get_pixmap_from_zip(nombre_archivo, size=size, id_api=id_api)
+                        if not pixmap:
+                            ruta_alt = os.path.join(self.path_imagenes, f"{nombre_archivo}_{id_api}.webp")
+                            if os.path.exists(ruta_alt):
+                                pixmap = QPixmap(ruta_alt).scaled(size[0], size[1], Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
 
                 if not pixmap or pixmap.isNull():
                     pixmap = get_card_placeholder_pixmap(size, nombre)

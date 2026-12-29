@@ -361,7 +361,7 @@ class BinderSlot(QLabel):
             if not self.lang_badge:
                 self.lang_badge = LanguageBadgeLabel(self.idioma, self)
             else:
-                self.lang_badge.setText(self.idioma)
+                self.lang_badge.set_idioma(self.idioma)
         elif self.lang_badge:
             self.lang_badge.hide()
 

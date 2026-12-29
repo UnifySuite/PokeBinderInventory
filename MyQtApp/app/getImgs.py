@@ -3,10 +3,11 @@ import io
 import os
 import re
 import sqlite3
+import time
 import threading
 import requests
 from PIL import Image
-from PyQt6.QtGui import QPixmap, QPainter, QColor, QFont, QLinearGradient
+from PyQt6.QtGui import QImage, QPixmap, QPainter, QColor, QFont, QLinearGradient
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QObject, QRunnable, QThreadPool, QRect
 from MyQtApp.ui.pixmap_cache import get_cached_pixmap
 
@@ -36,7 +37,9 @@ _placeholder_cache = {}
 # Índice ligero de URLs de imagen por idioma obtenido desde TCGdex (1 petición por idioma/sesión)
 _tcgdex_index_lock = threading.Lock()
 _tcgdex_image_index = {}  # lang_code -> {card_id_lower: image_base_url}
-_failed_downloads = set()  # (clean_id, lang_code) que fallaron en esta sesión
+_failed_downloads: dict[tuple, float] = {}  # key -> monotonic timestamp (TTL 60s para recuperar ante fallos 503/red)
+_FAILED_DOWNLOAD_TTL_SEC = 60.0
+_MIN_HD_WIDTH_PX = 550
 
 # Caché en memoria de image_url almacenadas en SQLite (Cartas.image_url)
 _db_img_lock = threading.Lock()
@@ -325,6 +328,8 @@ def get_pixmap_from_zip(relative_path, size=None, id_api=None):
             if not found and clean_id:
                 suffixes = tuple(f"_{clean_id}{e}" for e in extensions)
                 for key, path in _image_cache.items():
+                    if key.startswith(("ja/", "zh/", "zh-cn/")) or "_var_" in key:
+                        continue
                     if key.endswith(suffixes):
                         found = path
                         break
@@ -399,7 +404,8 @@ def save_bytes_as_png(image_bytes: bytes, target_path: str) -> bool:
         img = Image.open(io.BytesIO(image_bytes))
         if img.mode != "RGBA":
             img = img.convert("RGBA")
-        img.save(target_path, "PNG", optimize=True)
+        # compress_level=2 es ~6x más rápido que optimize=True y evita retrasos al abrir zoom HD
+        img.save(target_path, "PNG", compress_level=2)
         return True
     except Exception as e:
         print(f"Error guardando PNG HD: {e}")
@@ -486,11 +492,12 @@ def get_webp_pixmap(id_api, nombre_archivo=None, idioma="es", size=None, allow_l
                     if pix and not pix.isNull():
                         return pix
 
+    is_western = lang_code in ("en", "es", "fr", "pt")
     possible_keys = [
         f"{lang_code}/{clean_name}_{clean_id}.webp",
         f"{lang_code}/{clean_name}_{clean_id}.png",
     ]
-    if allow_lang_fallback:
+    if allow_lang_fallback and is_western:
         possible_keys.extend([
             f"en/{clean_name}_{clean_id}.webp",
             f"es/{clean_name}_{clean_id}.webp",
@@ -510,7 +517,7 @@ def get_webp_pixmap(id_api, nombre_archivo=None, idioma="es", size=None, allow_l
                 if pix and not pix.isNull():
                     return pix
 
-    if allow_lang_fallback:
+    if allow_lang_fallback and is_western:
         pix = get_pixmap_from_zip(clean_name, size=size, id_api=clean_id)
         if pix and not pix.isNull():
             return pix
@@ -657,13 +664,17 @@ def get_variant_image_url(id_api: str | None, idioma: str = "es", variante: str 
     lang_code = normalize_lang_code(idioma)
     cl = str(id_api).lower()
     canon = tcgdex_to_pokemontcg_id(id_api).lower()
-    by_lang, by_any = _load_db_variant_image_urls()
-    return (
-        by_lang.get((cl, lang_code, vn))
-        or by_lang.get((canon, lang_code, vn))
-        or by_any.get((cl, vn))
-        or by_any.get((canon, vn))
-    )
+    by_lang, _by_any = _load_db_variant_image_urls()
+    exact = by_lang.get((cl, lang_code, vn))
+    if exact:
+        return exact
+    if lang_code in ("en", "es", "fr", "pt"):
+        return (
+            by_lang.get((canon, lang_code, vn))
+            or by_lang.get((cl, "en", vn))
+            or by_lang.get((canon, "en", vn))
+        )
+    return None
 
 
 def get_available_variant_images(id_api: str | None, idioma: str = "es") -> dict[str, str]:
@@ -673,14 +684,19 @@ def get_available_variant_images(id_api: str | None, idioma: str = "es") -> dict
     lang_code = normalize_lang_code(idioma)
     cl = str(id_api).lower()
     canon = tcgdex_to_pokemontcg_id(id_api).lower()
-    by_lang, by_any = _load_db_variant_image_urls()
+    by_lang, _by_any = _load_db_variant_image_urls()
     found = {}
-    for (cid, var), url in by_any.items():
-        if cid in (cl, canon):
-            found[var] = url
-    for (cid, lc, var), url in by_lang.items():
-        if cid in (cl, canon) and lc == lang_code:
-            found[var] = url
+    if lang_code in ("en", "es", "fr", "pt"):
+        for (cid, lc, var), url in by_lang.items():
+            if cid in (cl, canon) and lc == "en":
+                found[var] = url
+        for (cid, lc, var), url in by_lang.items():
+            if cid in (cl, canon) and lc == lang_code:
+                found[var] = url
+    else:
+        for (cid, lc, var), url in by_lang.items():
+            if cid == cl and lc == lang_code:
+                found[var] = url
     return found
 
 
@@ -761,11 +777,14 @@ def _upgrade_url_for_hires(url: str) -> list[str]:
             out.append(url[:-4] + "_hires.png")
         out.append(url)
     elif "limitlesstcg.nyc3.cdn.digitaloceanspaces.com/" in url:
-        if "_SM.png" in url:
-            out.append(url.replace("_SM.png", "_LG.png"))
-            out.append(url.replace("_SM.png", ".png"))
-        elif "_SM.webp" in url:
-            out.append(url.replace("_SM.webp", ".webp"))
+        # En Limitless TCG: .png sin sufijo = 736x1024 Full HD; _LG.png = 460x640; _SM.png = 274x381
+        if url.endswith("_SM.png"):
+            out.append(url[:-7] + ".png")
+            out.append(url[:-7] + "_LG.png")
+        elif url.endswith("_LG.png"):
+            out.append(url[:-7] + ".png")
+        elif url.endswith("_SM.webp"):
+            out.append(url[:-8] + ".webp")
         out.append(url)
     elif "tcgplayer-cdn.tcgplayer.com/product/" in url:
         m = re.search(r"/product/(\d+)", url)
@@ -814,8 +833,8 @@ def _build_limitless_urls(id_api: str, lang_code: str, set_id: str | None = None
         urls.append(f"https://limitlesstcg.nyc3.cdn.digitaloceanspaces.com/pocket/{s_part}/{s_part}_{n_pad}_EN_SM.webp")
         return urls
 
-    # 2. Cartas japonesas y chinas tradicionales que comparten código de set asiático (/tpc/{SET}/...)
-    if lang_code in ("ja", "zh"):
+    # 2. Cartas japonesas (/tpc/{SET}/...) — exclusivo para JA (ZH posee numeración propia en promos y sets TW)
+    if lang_code == "ja":
         # En Limitless JP los números suelen ir sin ceros a la izquierda (o 3 dígitos para algunos sets)
         jp_set = s_part
         if jp_set.lower() == "sv-p":
@@ -864,7 +883,7 @@ def _build_limitless_urls(id_api: str, lang_code: str, set_id: str | None = None
     if "EN" not in lim_langs:
         lim_langs.append("EN")
 
-    suffixes = ("_LG.png", "_SM.png") if hires else ("_SM.png", "_LG.png")
+    suffixes = (".png", "_LG.png", "_SM.png") if hires else ("_SM.png", "_LG.png")
     for ll in lim_langs:
         for nc in dict.fromkeys(num_candidates):
             for suf in suffixes:
@@ -873,12 +892,14 @@ def _build_limitless_urls(id_api: str, lang_code: str, set_id: str | None = None
 
 
 def _build_scrydex_urls(id_api: str, lang_code: str, set_id: str | None = None, number: str | None = None, hires: bool = False) -> list[str]:
-    """Construye URLs candidatas de Scrydex CDN (EN y JA)."""
+    """Construye URLs candidatas de Scrydex CDN (occidentales y JA)."""
     urls = []
     if not id_api or "-" not in id_api:
         return urls
+    if lang_code in ("zh", "zh-cn"):
+        return urls
     size_order = ("large", "medium", "small") if hires else ("small", "medium")
-    if lang_code in ("ja", "zh"):
+    if lang_code == "ja":
         s_part = (set_id or id_api.split("-", 1)[0]).lower().replace("-", "")
         n_part = number or id_api.split("-", 1)[1]
         n_clean = n_part.lstrip("0") or "0" if n_part.isdigit() else n_part
@@ -938,7 +959,10 @@ def build_candidate_image_urls(
     urls.extend(_build_scrydex_urls(id_api, lang_code, set_id=set_id, number=number, hires=hires))
 
     # 5. Pokémon TCG CDN (images.pokemontcg.io) con alias completo
-    if lang_code != "ja":
+    is_western = lang_code in ("en", "es", "fr", "pt")
+
+    # 5. Pokémon TCG CDN (images.pokemontcg.io) SOLO para sets occidentales que comparten numeración
+    if is_western:
         ptcg_id = tcgdex_to_pokemontcg_id(id_api)
         if "-" in ptcg_id:
             p_set, p_num = ptcg_id.split("-", 1)
@@ -952,15 +976,8 @@ def build_candidate_image_urls(
                 urls.append(f"https://images.pokemontcg.io/{mapped_s}/{num_clean or number}_hires.png")
             urls.append(f"https://images.pokemontcg.io/{mapped_s}/{num_clean or number}.png")
 
-    # 6. Fallbacks EN/JA (TCGdex EN + DB JA/cualquier idioma)
-    if lang_code == "zh":
-        db_ja = by_lang.get((clean_id, "ja"))
-        if db_ja and db_ja != db_url:
-            if hires:
-                urls.extend(_upgrade_url_for_hires(db_ja))
-            else:
-                urls.append(db_ja)
-    if lang_code != "en":
+    # 6. Fallbacks EN (SOLO para idiomas occidentales es/fr/pt, nunca hacia sets asiáticos con numeración distinta)
+    if is_western and lang_code != "en":
         idx_en = _get_tcgdex_image_index("en")
         base_en = idx_en.get(clean_id)
         if base_en:
@@ -968,12 +985,12 @@ def build_candidate_image_urls(
                 urls.extend([f"{base_en}/high.png", f"{base_en}/high.webp", f"{base_en}/low.webp"])
             else:
                 urls.append(f"{base_en}/low.webp")
-        db_any = by_any.get(clean_id)
-        if db_any and db_any != db_url:
+        db_en = by_lang.get((clean_id, "en"))
+        if db_en and db_en != db_url:
             if hires:
-                urls.extend(_upgrade_url_for_hires(db_any))
+                urls.extend(_upgrade_url_for_hires(db_en))
             else:
-                urls.append(db_any)
+                urls.append(db_en)
 
     # Deduplicar preservando orden exacto
     seen = set()
@@ -991,6 +1008,8 @@ def _get_tcgdex_image_index(lang_code: str) -> dict:
     Solo hace 1 llamada HTTP por idioma en toda la sesión, acelerando drásticamente la galería.
     """
     lang_code = normalize_lang_code(lang_code)
+    if lang_code not in ("en", "es", "fr", "pt", "ja", "zh"):
+        return {}
     with _tcgdex_index_lock:
         if lang_code in _tcgdex_image_index:
             return _tcgdex_image_index[lang_code]
@@ -1015,6 +1034,20 @@ def _get_tcgdex_image_index(lang_code: str) -> dict:
     with _tcgdex_index_lock:
         _tcgdex_image_index[lang_code] = mapping
     return mapping
+
+
+def _is_recent_failure(fail_key: tuple) -> bool:
+    ts = _failed_downloads.get(fail_key)
+    if ts is None:
+        return False
+    if (time.monotonic() - ts) < _FAILED_DOWNLOAD_TTL_SEC:
+        return True
+    _failed_downloads.pop(fail_key, None)
+    return False
+
+
+def _record_failure(fail_key: tuple) -> None:
+    _failed_downloads[fail_key] = time.monotonic()
 
 
 def download_card_webp(
@@ -1055,7 +1088,7 @@ def download_card_webp(
             register_image_in_cache(var_target_path, IMAGES_DIR)
             return var_target_path
         var_fail_key = (clean_id, lang_code, vslug)
-        if var_fail_key not in _failed_downloads:
+        if not _is_recent_failure(var_fail_key):
             for cand_u in dict.fromkeys([var_url] + _upgrade_url_for_hires(var_url)):
                 try:
                     resp = requests.get(cand_u, headers=_HTTP_HEADERS, timeout=10)
@@ -1065,7 +1098,7 @@ def download_card_webp(
                             return var_target_path
                 except Exception:
                     continue
-            _failed_downloads.add(var_fail_key)
+            _record_failure(var_fail_key)
 
     target_path = os.path.join(target_dir, f"{clean_name}_{clean_id}.webp")
 
@@ -1074,7 +1107,7 @@ def download_card_webp(
         return target_path
 
     fail_key = (clean_id, lang_code)
-    if fail_key in _failed_downloads:
+    if _is_recent_failure(fail_key):
         return None
 
     # Fast-path: probar directamente la URL guardada en SQLite antes de consultar índices remotos
@@ -1113,7 +1146,7 @@ def download_card_webp(
         except Exception:
             continue
 
-    _failed_downloads.add(fail_key)
+    _record_failure(fail_key)
     return None
 
 
@@ -1196,9 +1229,17 @@ class CardImageLoaderManager(QObject):
             self.image_ready.emit(card_key, local_path)
 
 
+def _image_width_from_bytes(image_bytes: bytes) -> int:
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as im:
+            return int(im.size[0])
+    except Exception:
+        return 0
+
+
 class HDImageDownloaderThread(QThread):
     """Hilo en segundo plano para obtener e integrar la imagen Full HD en formato .png (incluyendo variantes)."""
-    image_loaded = pyqtSignal(QPixmap, str)  # (pixmap, id_api)
+    image_loaded = pyqtSignal(object, str)  # (QImage/QPixmap, id_api)
 
     def __init__(self, id_api, set_id=None, number=None, nombre_archivo=None, idioma="es", variante=None, parent=None):
         super().__init__(parent)
@@ -1208,6 +1249,15 @@ class HDImageDownloaderThread(QThread):
         self.nombre_archivo = nombre_archivo or (id_api or "card")
         self.idioma = normalize_lang_code(idioma)
         self.variante = normalize_variant_name(variante) if variante else None
+
+    def _emit_image_bytes(self, image_bytes: bytes, target_path: str | None = None):
+        qimg = QImage.fromData(image_bytes)
+        if qimg.isNull():
+            return False
+        if target_path:
+            save_bytes_as_png(image_bytes, target_path)
+        self.image_loaded.emit(qimg, self.id_api)
+        return True
 
     def run(self):
         if not self.id_api:
@@ -1229,9 +1279,9 @@ class HDImageDownloaderThread(QThread):
             root_var_hd_png_target = os.path.join(IMAGES_HD_DIR, f"{clean_name}_{clean_id}_var_{vslug}_hires.png")
             for target in [var_hd_png_target, root_var_hd_png_target]:
                 if os.path.exists(target):
-                    pix = QPixmap(target)
-                    if pix and not pix.isNull():
-                        self.image_loaded.emit(pix, self.id_api)
+                    qimg = QImage(target)
+                    if not qimg.isNull():
+                        self.image_loaded.emit(qimg, self.id_api)
                         return
         else:
             var_hd_png_target = None
@@ -1244,42 +1294,51 @@ class HDImageDownloaderThread(QThread):
                 try:
                     resp = requests.get(url, headers=_HTTP_HEADERS, timeout=12)
                     if _is_valid_image_response(resp):
-                        if save_bytes_as_png(resp.content, var_hd_png_target):
-                            pix = QPixmap(var_hd_png_target)
-                            if pix and not pix.isNull():
-                                self.image_loaded.emit(pix, self.id_api)
-                                return
+                        if self._emit_image_bytes(resp.content, var_hd_png_target):
+                            return
                 except Exception as e:
                     print(f"Error descargando variante HD desde {url}: {e}")
 
-        # 1. Si la imagen HD PNG base ya existe localmente, cargarla directamente
+        # 1. Si la imagen HD PNG base ya existe localmente (con resolución real), cargarla directamente
         for target in [base_hd_png_target, root_base_hd_png_target]:
             if os.path.exists(target):
-                pix = QPixmap(target)
-                if pix and not pix.isNull():
-                    self.image_loaded.emit(pix, self.id_api)
+                qimg = QImage(target)
+                if not qimg.isNull() and qimg.width() >= _MIN_HD_WIDTH_PX:
+                    self.image_loaded.emit(qimg, self.id_api)
                     return
 
         hd_png_target = base_hd_png_target
+        best_w = 0
+        best_bytes: bytes | None = None
 
-        # 2. Fast-path HD desde URL guardada en SQLite antes de consultar índices remotos
+        def _try_url(cand_url: str) -> bool:
+            nonlocal best_w, best_bytes
+            if not cand_url or cand_url in tried_urls:
+                return False
+            tried_urls.add(cand_url)
+            try:
+                resp = requests.get(cand_url, headers=_HTTP_HEADERS, timeout=12)
+                if not _is_valid_image_response(resp):
+                    return False
+                w = _image_width_from_bytes(resp.content)
+                if w > best_w:
+                    best_w = w
+                    best_bytes = resp.content
+                if w >= _MIN_HD_WIDTH_PX:
+                    return self._emit_image_bytes(resp.content, hd_png_target)
+            except Exception as e:
+                print(f"Error descargando imagen HD desde {cand_url}: {e}")
+            return False
+
+        # 2. Fast-path HD desde URL guardada en SQLite (solo corta temprano si alcanza >= 550px de ancho)
         by_lang, _by_any = _load_db_image_urls()
         db_url = by_lang.get((clean_id, self.idioma))
         if db_url:
             for url in _upgrade_url_for_hires(db_url):
-                tried_urls.add(url)
-                try:
-                    resp = requests.get(url, headers=_HTTP_HEADERS, timeout=12)
-                    if _is_valid_image_response(resp):
-                        if save_bytes_as_png(resp.content, hd_png_target):
-                            pix = QPixmap(hd_png_target)
-                            if pix and not pix.isNull():
-                                self.image_loaded.emit(pix, self.id_api)
-                                return
-                except Exception as e:
-                    print(f"Error descargando imagen HD desde {url}: {e}")
+                if _try_url(url):
+                    return
 
-        # 3. Cascada completa multi-API HD si el fast-path no encontró imagen
+        # 3. Cascada completa multi-API HD si el fast-path no alcanzó HD real
         urls_to_try = build_candidate_image_urls(
             self.id_api,
             idioma=self.idioma,
@@ -1287,18 +1346,10 @@ class HDImageDownloaderThread(QThread):
             number=self.number,
             hires=True,
         )
-
         for url in urls_to_try:
-            if url in tried_urls:
-                continue
-            tried_urls.add(url)
-            try:
-                resp = requests.get(url, headers=_HTTP_HEADERS, timeout=12)
-                if _is_valid_image_response(resp):
-                    if save_bytes_as_png(resp.content, hd_png_target):
-                        pix = QPixmap(hd_png_target)
-                        if pix and not pix.isNull():
-                            self.image_loaded.emit(pix, self.id_api)
-                            return
-            except Exception as e:
-                print(f"Error descargando imagen HD desde {url}: {e}")
+            if _try_url(url):
+                return
+
+        # Si ninguna fuente alcanzó 550px (ej. CHS 300x419 o sets antiguos), emitir la mejor disponible sin envenenar images_hd
+        if best_bytes is not None:
+            self._emit_image_bytes(best_bytes, target_path=None)

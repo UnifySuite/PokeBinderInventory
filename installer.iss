@@ -1,6 +1,6 @@
 ﻿; Script de Inno Setup para PokeBinder (UnifySuite)
 #define MyAppName "PokeBinder"
-#define MyAppVersion "1.5.0"
+#define MyAppVersion "3.2.0"
 #define MyAppPublisher "UnifySuite (Alan Dave)"
 #define MyAppURL "https://github.com/UnifySuite/PokeBinderInventory"
 #define MyAppExeName "PokeBinder.exe"

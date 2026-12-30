@@ -14,7 +14,7 @@ def _resolve_repo_root() -> str:
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-def _load_app_version(default: str = "2.4.1") -> str:
+def _load_app_version(default: str = "3.2.0") -> str:
     candidates = []
     if getattr(sys, "frozen", False):
         candidates.append(os.path.dirname(os.path.abspath(sys.executable)))
@@ -35,7 +35,7 @@ def _load_app_version(default: str = "2.4.1") -> str:
     return default
 
 
-APP_VERSION = _load_app_version("2.4.1")
+APP_VERSION = _load_app_version("3.2.0")
 
 # Rutas absolutas del proyecto
 if getattr(sys, "frozen", False):

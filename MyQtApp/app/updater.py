@@ -36,7 +36,7 @@ from PyQt6.QtWidgets import (
 APP_NAME = 'PokeBinder'
 APP_ID = 'pokebinder'
 GITHUB_REPO = 'UnifySuite/PokeBinderInventory'
-DEFAULT_VERSION = '2.4.3'
+DEFAULT_VERSION = '3.2.0'
 FALLBACK_SETUP_ASSET = 'PokeBinder-Setup.exe'
 FALLBACK_ZIP_ASSET = 'PokeBinder.zip'
 EXCLUDED_ASSETS = ('images.zip',)

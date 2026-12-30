@@ -14,7 +14,7 @@ def _resolve_repo_root() -> str:
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-def _load_app_version(default: str = "3.2.0") -> str:
+def _load_app_version(default: str = "3.2.1") -> str:
     candidates = []
     if getattr(sys, "frozen", False):
         candidates.append(os.path.dirname(os.path.abspath(sys.executable)))
@@ -26,7 +26,7 @@ def _load_app_version(default: str = "3.2.0") -> str:
         vf = os.path.join(base, "version.json")
         if os.path.isfile(vf):
             try:
-                with open(vf, "r", encoding="utf-8") as fh:
+                with open(vf, "r", encoding="utf-8-sig") as fh:
                     v = str(json.load(fh).get("version", "")).strip().lstrip("vV")
                 if v:
                     return v
@@ -35,7 +35,7 @@ def _load_app_version(default: str = "3.2.0") -> str:
     return default
 
 
-APP_VERSION = _load_app_version("3.2.0")
+APP_VERSION = _load_app_version("3.2.1")
 
 # Rutas absolutas del proyecto
 if getattr(sys, "frozen", False):

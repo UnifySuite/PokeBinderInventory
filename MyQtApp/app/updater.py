@@ -36,7 +36,7 @@ from PyQt6.QtWidgets import (
 APP_NAME = 'PokeBinder'
 APP_ID = 'pokebinder'
 GITHUB_REPO = 'UnifySuite/PokeBinderInventory'
-DEFAULT_VERSION = '3.2.0'
+DEFAULT_VERSION = '3.2.1'
 FALLBACK_SETUP_ASSET = 'PokeBinder-Setup.exe'
 FALLBACK_ZIP_ASSET = 'PokeBinder.zip'
 EXCLUDED_ASSETS = ('images.zip',)
@@ -111,7 +111,7 @@ def get_current_version() -> str:
         vf = os.path.join(base, "version.json")
         if os.path.isfile(vf):
             try:
-                with open(vf, "r", encoding="utf-8") as fh:
+                with open(vf, "r", encoding="utf-8-sig") as fh:
                     data = json.load(fh)
                 v = str(data.get("version", "")).strip().lstrip("vV")
                 if v:
@@ -124,7 +124,7 @@ def get_current_version() -> str:
             home = os.environ.get("USERPROFILE") or os.path.expanduser("~")
             iv_file = os.path.join(home, ".unifysuite", "installed_versions.json")
             if os.path.isfile(iv_file):
-                with open(iv_file, "r", encoding="utf-8") as fh:
+                with open(iv_file, "r", encoding="utf-8-sig") as fh:
                     versions = json.load(fh)
                 v = str(versions.get(APP_ID, "")).strip().lstrip("vV")
                 if v:
@@ -399,15 +399,17 @@ for ($i = 0; $i -lt 60; $i++) {{
 $zipPath = '{zip_path.replace("'", "''")}'
 $appDir = '{app_dir.replace("'", "''")}'
 $exePath = '{exe_path.replace("'", "''")}'
+$utf8NoBom = New-Object System.Text.UTF8Encoding $false
 $verFile = Join-Path $appDir 'version.json'
 $hubFile = '{installed_json.replace("'", "''")}'
 Expand-Archive -Path $zipPath -DestinationPath $appDir -Force
-@{{ version = '{target_version}' }} | ConvertTo-Json | Set-Content -Path $verFile -Encoding utf8
+$verJson = @{{ version = '{target_version}' }} | ConvertTo-Json
+[System.IO.File]::WriteAllText($verFile, $verJson, $utf8NoBom)
 if (Test-Path $hubFile) {{
     try {{
-        $obj = Get-Content $hubFile -Raw | ConvertFrom-Json
+        $obj = [System.IO.File]::ReadAllText($hubFile) | ConvertFrom-Json
         $obj | Add-Member -NotePropertyName '{APP_ID}' -NotePropertyValue '{target_version}' -Force
-        $obj | ConvertTo-Json | Set-Content -Path $hubFile -Encoding utf8
+        [System.IO.File]::WriteAllText($hubFile, ($obj | ConvertTo-Json), $utf8NoBom)
     }} catch {{}}
 }}
 Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
